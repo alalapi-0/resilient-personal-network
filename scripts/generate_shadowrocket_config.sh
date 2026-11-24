@@ -15,7 +15,7 @@ OUTPUT_FILE="${OUTPUT_FILE:-configs/client/shadowrocket.conf}"
 NODE_HOST="${NODE_HOST:-}"
 XRAY_REALITY_PUBLIC_KEY="${XRAY_REALITY_PUBLIC_KEY:-}"
 CLIENT_FINGERPRINT="${CLIENT_FINGERPRINT:-chrome}"
-NODE_NAME="${NODE_NAME:-jp-tokyo-01}"
+NODE_NAME="${NODE_NAME:-}"
 
 if [ -z "$NODE_HOST" ]; then
   echo "[error] 缺少 NODE_HOST"

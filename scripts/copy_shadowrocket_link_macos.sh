@@ -9,6 +9,12 @@ set -euo pipefail
 # 3) 链接文件 configs/client/shadowrocket_link.txt 已被 .gitignore 忽略；
 # 4) 剪贴板中会短暂保存真实节点链接，用完后可以复制一段普通文字覆盖。
 
+if [[ -z "${LINK_FILE:-}" || -z "${SERVER_CONFIG:-}" ]]; then
+  # shellcheck source=lib/require_tty.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/require_tty.sh"
+  require_standalone_xray
+fi
+
 LINK_FILE="${LINK_FILE:-configs/client/shadowrocket_link.txt}"
 SERVER_CONFIG="${SERVER_CONFIG:-configs/server/config.json}"
 

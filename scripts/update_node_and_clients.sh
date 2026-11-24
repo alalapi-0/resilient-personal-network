@@ -27,7 +27,7 @@ REMOTE_CONFIG_PATH="${REMOTE_CONFIG_PATH:-/usr/local/etc/xray/config.json}"
 LOCAL_CONFIG_FILE="${LOCAL_CONFIG_FILE:-configs/server/config.json}"
 
 NODE_HOST="${NODE_HOST:-}"
-NODE_NAME="${NODE_NAME:-jp-tokyo-01}"
+NODE_NAME="${NODE_NAME:-}"
 CLIENT_FINGERPRINT="${CLIENT_FINGERPRINT:-chrome}"
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 
@@ -99,7 +99,7 @@ if [ "$REMOTE_REQUESTED" = "yes" ]; then
   require_vps_host
 fi
 
-if [ "$REMOTE_REQUESTED" = "yes" ] && [ -z "$SSH_CONTROL_PATH" ]; then
+if [ "$REMOTE_REQUESTED" = "yes" ] && [ "${SSH_SECURITY_MODE:-personal-strict}" = legacy ] && [ -z "$SSH_CONTROL_PATH" ]; then
   SSH_CONTROL_DIR="${SSH_CONTROL_DIR:-/tmp/rpn-ssh-${USER:-user}}"
   mkdir -p "$SSH_CONTROL_DIR"
   chmod 700 "$SSH_CONTROL_DIR"
@@ -247,9 +247,10 @@ su -s /bin/sh -c "test -r '$REMOTE_CONFIG_PATH' && echo '[remote-ok] config read
 
 CONFIG_PORT="$(jq -r '.inbounds[0].port' "$REMOTE_CONFIG_PATH")"
 if command -v ufw >/dev/null 2>&1; then
-  UFW_FIRST_LINE="$(ufw status 2>/dev/null | head -n 1 || true)"
-  if printf '%s\n' "$UFW_FIRST_LINE" | grep -qi 'active'; then
-    if ufw status | grep -Eq "^${CONFIG_PORT}/tcp[[:space:]]+ALLOW"; then
+  UFW_STATUS="$(LC_ALL=C ufw status 2>/dev/null)" || UFW_STATUS=""
+  UFW_FIRST_LINE="${UFW_STATUS%%$'\n'*}"
+  if [ "$UFW_FIRST_LINE" = "Status: active" ]; then
+    if printf '%s\n' "$UFW_STATUS" | grep -Eq "^${CONFIG_PORT}/tcp[[:space:]]+ALLOW"; then
       echo "[remote-ok] ufw already allows tcp port $CONFIG_PORT"
     else
       ufw allow proto tcp to any port "$CONFIG_PORT" comment 'resilient-personal-network xray inbound' >/dev/null

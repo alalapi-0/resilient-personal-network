@@ -1,0 +1,36 @@
+[Unit]
+Description=RPN Xray node with OS-protected credentials
+Documentation=https://github.com/XTLS/Xray-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=rpn-xray
+LoadCredentialEncrypted=xray.json:/etc/credstore.encrypted/rpn-xray-config
+ExecStartPre=/bin/sh -c 'case "$(stat -f -c %%T "$CREDENTIALS_DIRECTORY")" in ramfs|tmpfs) exit 0;; *) exit 78;; esac'
+ExecStart=/usr/local/lib/resilient-personal-network/xray run -config %d/xray.json
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+UMask=0077
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=23 78
+
+[Install]
+WantedBy=multi-user.target

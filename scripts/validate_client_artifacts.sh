@@ -379,6 +379,11 @@ for index in "${!CONF_PATHS[@]}"; do
   else
     error "$conf_label AI 分流规则不完整"
   fi
+  if check_shadowrocket_final_proxy "$conf_path" >/dev/null; then
+    ok "$conf_label FINAL 兜底使用代理"
+  else
+    error "$conf_label FINAL 兜底缺失、重复、位置错误或使用直连"
+  fi
 done
 
 CLIENT_ARTIFACT_KINDS_CSV="$(IFS=,; echo "${CLIENT_ARTIFACT_KINDS[*]}")"

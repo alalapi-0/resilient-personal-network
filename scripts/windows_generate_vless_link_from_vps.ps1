@@ -60,7 +60,7 @@ try {
 
   $NodeName = $env:NODE_NAME
   if (-not $NodeName) {
-    $NodeName = "jp-tokyo-01"
+    throw "Set NODE_NAME explicitly for this standalone export."
   }
 
   $RemoteConfigPath = $env:REMOTE_CONFIG_PATH
@@ -99,7 +99,7 @@ SNI="$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0]' "$CFG"
 SID="$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0]' "$CFG")"
 PRIV="$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$CFG")"
 PUB="$(/usr/local/bin/xray x25519 -i "$PRIV" | sed -nE 's/^(Public key|PublicKey|Password \(PublicKey\)):[[:space:]]*//p' | head -n 1 | tr -d '\r\n ')"
-NODE_NAME_ENCODED="$(jq -rn --arg value "${NODE_NAME:-jp-tokyo-01}" '$value | @uri')"
+NODE_NAME_ENCODED="$(jq -rn --arg value "${NODE_NAME:-}" '$value | @uri')"
 
 test -n "$UUID" || { echo "ERR: UUID empty" >&2; exit 1; }
 test -n "$PORT" || { echo "ERR: PORT empty" >&2; exit 1; }

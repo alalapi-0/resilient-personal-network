@@ -128,9 +128,10 @@ CONFIG_PORT="$(jq -r '.inbounds[0].port' "$REMOTE_CONFIG_PATH")"
 # 如果 VPS 启用了 UFW 防火墙，则放行当前 Xray TCP 入站端口。
 # 说明：VLESS + REALITY 这里的入站连接是 TCP；客户端里的 UDP 转发是隧道内流量，不需要额外开放 UDP 443。
 if command -v ufw >/dev/null 2>&1; then
-  UFW_FIRST_LINE="$(ufw status 2>/dev/null | head -n 1 || true)"
-  if printf '%s\n' "$UFW_FIRST_LINE" | grep -qi 'active'; then
-    if ufw status | grep -Eq "^${CONFIG_PORT}/tcp[[:space:]]+ALLOW"; then
+  UFW_STATUS="$(LC_ALL=C ufw status 2>/dev/null)" || UFW_STATUS=""
+  UFW_FIRST_LINE="${UFW_STATUS%%$'\n'*}"
+  if [ "$UFW_FIRST_LINE" = "Status: active" ]; then
+    if printf '%s\n' "$UFW_STATUS" | grep -Eq "^${CONFIG_PORT}/tcp[[:space:]]+ALLOW"; then
       echo "[remote-ok] ufw already allows tcp port $CONFIG_PORT"
     else
       ufw allow proto tcp to any port "$CONFIG_PORT" comment 'resilient-personal-network xray inbound' >/dev/null

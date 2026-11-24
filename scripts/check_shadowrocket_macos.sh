@@ -28,6 +28,7 @@ fi
 
 echo
 check_shadowrocket_ai_workflow_domains "$CONFIG_FILE"
+check_shadowrocket_final_proxy "$CONFIG_FILE"
 
 echo
 echo "[done] shadowrocket macos check finished"

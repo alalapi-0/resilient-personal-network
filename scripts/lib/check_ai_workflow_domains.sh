@@ -130,3 +130,41 @@ check_shadowrocket_ai_workflow_domains() {
   echo "[ok] AI 工作流域名分流规则完整"
   return 0
 }
+
+check_shadowrocket_final_proxy() {
+  local conf_file="$1"
+  if awk '
+    function trim(value) {
+      sub(/^[ \t\r]+/, "", value)
+      sub(/[ \t\r]+$/, "", value)
+      return value
+    }
+    {
+      line = trim($0)
+      if (line == "" || line ~ /^[#;]/) next
+      sub(/[ \t]+[#;].*$/, "", line)
+      line = trim(line)
+      if (line ~ /^\[/) {
+        in_rules = (toupper(line) == "[RULE]")
+        if (in_rules) rule_sections++
+        next
+      }
+      if (!in_rules) next
+      rule_count++
+      field_count = split(line, fields, ",")
+      if (toupper(trim(fields[1])) == "FINAL") {
+        final_count++
+        final_position = rule_count
+        proxy_final = (field_count == 2 && toupper(trim(fields[2])) == "PROXY")
+      }
+    }
+    END {
+      exit !(rule_sections == 1 && final_count == 1 && proxy_final && final_position == rule_count)
+    }
+  ' "$conf_file"; then
+    echo "[ok] FINAL 兜底规则唯一、位于末尾且使用 PROXY"
+  else
+    echo "[error] FINAL 兜底必须唯一、位于规则末尾且使用 PROXY，不能使用 DIRECT"
+    return 1
+  fi
+}

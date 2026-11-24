@@ -2,7 +2,22 @@
 # 说明：供需要 VPS_HOST 或交互确认的脚本 source，非 TTY 时快速失败并给出示例命令。
 # 用法：在脚本开头设置 SCRIPT_BASENAME 后 source 本文件。
 
+# 已采用新客户端发布的 Mac 通过受保护的发布入口维护当前节点。
+require_standalone_xray() {
+  if [[ "$(uname -s)" == Darwin ]]; then
+    local current_profiles
+    local account_home
+    account_home="$(/usr/bin/python3 -I -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')" || return 1
+    current_profiles="$account_home/Library/Application Support/resilient-personal-network/device-profiles/current"
+    if [[ -e "$current_profiles" || -L "$current_profiles" ]]; then
+      echo "[error] 此 Mac 已采用受保护的当前节点。日常导出见 docs/node-consumers-current.md，正式健康检查请使用 scripts/check_secure_node.py。" >&2
+      return 1
+    fi
+  fi
+}
+
 require_vps_host() {
+  require_standalone_xray || exit 1
   if [ -n "${VPS_HOST:-}" ]; then
     return 0
   fi
@@ -53,7 +68,79 @@ require_confirm_value() {
   fi
 }
 
+# Personal maintenance defaults to a deliberately isolated OpenSSH invocation.
+# The legacy policy is an explicit compatibility route, not suitable for a new
+# host whose key/identity has not been independently verified.
+configure_personal_ssh_opts() {
+  case "${SSH_AUTH_MODE:-publickey}" in
+    auto|publickey) ;;
+    *) echo '[error] personal-strict SSH requires publickey authentication' >&2; exit 1 ;;
+  esac
+  case "${SSH_IDENTITY_FILE:-}" in
+    /*) ;;
+    *) echo '[error] personal-strict SSH requires an absolute SSH_IDENTITY_FILE' >&2; exit 1 ;;
+  esac
+  if [ ! -f "$SSH_IDENTITY_FILE" ] || [ ! -r "$SSH_IDENTITY_FILE" ] || [ -L "$SSH_IDENTITY_FILE" ]; then
+    echo '[error] SSH_IDENTITY_FILE must be a readable regular file, not a symlink' >&2
+    exit 1
+  fi
+  SSH_KNOWN_HOSTS_FILE="${SSH_KNOWN_HOSTS_FILE:-$HOME/.ssh/known_hosts}"
+  case "$SSH_KNOWN_HOSTS_FILE" in
+    /*) ;;
+    *) echo '[error] SSH_KNOWN_HOSTS_FILE must be absolute' >&2; exit 1 ;;
+  esac
+  if [ ! -f "$SSH_KNOWN_HOSTS_FILE" ] || [ ! -r "$SSH_KNOWN_HOSTS_FILE" ] || [ -L "$SSH_KNOWN_HOSTS_FILE" ]; then
+    echo '[error] independently verified SSH_KNOWN_HOSTS_FILE is required' >&2
+    exit 1
+  fi
+  if [ "${SSH_ASKPASS_MODE:-none}" != none ]; then
+    echo '[error] personal-strict SSH does not launch an askpass helper' >&2
+    exit 1
+  fi
+  if [ -n "${SSH_CONTROL_PATH:-}" ]; then
+    echo '[error] personal-strict SSH does not reuse a control connection' >&2
+    exit 1
+  fi
+  SSH_AUTH_OPTS=(
+    -F /dev/null
+    -i "$SSH_IDENTITY_FILE"
+    -o IdentityAgent=none
+    -o IdentitiesOnly=yes
+    -o PreferredAuthentications=publickey
+    -o PasswordAuthentication=no
+    -o KbdInteractiveAuthentication=no
+    -o BatchMode=yes
+    -o StrictHostKeyChecking=yes
+    -o UpdateHostKeys=no
+    -o "UserKnownHostsFile=$SSH_KNOWN_HOSTS_FILE"
+    -o GlobalKnownHostsFile=/dev/null
+    -o ForwardAgent=no
+    -o ClearAllForwardings=yes
+    -o ControlMaster=no
+    -o ControlPersist=no
+    -o ControlPath=none
+    -o AddKeysToAgent=no
+  )
+  case "${SSH_KEYCHAIN_MODE:-none}" in
+    none) ;;
+    macos)
+      if [ "$(uname -s)" != Darwin ]; then
+        echo '[error] SSH_KEYCHAIN_MODE=macos requires macOS' >&2
+        exit 1
+      fi
+      SSH_AUTH_OPTS+=(-o IgnoreUnknown=UseKeychain -o UseKeychain=yes)
+      ;;
+    *) echo '[error] invalid SSH_KEYCHAIN_MODE' >&2; exit 1 ;;
+  esac
+}
+
 configure_ssh_auth_opts() {
+  SSH_SECURITY_MODE="${SSH_SECURITY_MODE:-personal-strict}"
+  case "$SSH_SECURITY_MODE" in
+    personal-strict) configure_personal_ssh_opts; return ;;
+    legacy) ;; # Existing owner-managed routes only; explicitly selected.
+    *) echo '[error] SSH_SECURITY_MODE must be personal-strict or legacy' >&2; exit 1 ;;
+  esac
   SSH_AUTH_MODE="${SSH_AUTH_MODE:-auto}"
   SSH_ASKPASS_MODE="${SSH_ASKPASS_MODE:-none}"
   SSH_KEYCHAIN_MODE="${SSH_KEYCHAIN_MODE:-none}"

@@ -1,0 +1,29 @@
+[Unit]
+Description=Personal network maintenance mail queue
+After=network-online.target
+
+[Service]
+Type=simple
+User=rpn-mail
+Group=rpn-mail
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/resilient-personal-network/rotation_mail_server.py worker
+Restart=on-failure
+RestartSec=15
+StateDirectory=rpn-mail
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,12 @@ set -euo pipefail
 # 3) 输出文件位于 configs/client/，已被 .gitignore 忽略；
 # 4) 该文件包含真实节点信息，只能通过可信方式传到 Windows 电脑。
 
+if [[ -z "${SOURCE_LINK_FILE:-}" || -z "${SERVER_CONFIG:-}" ]]; then
+  # shellcheck source=lib/require_tty.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/require_tty.sh"
+  require_standalone_xray
+fi
+
 SOURCE_LINK_FILE="${SOURCE_LINK_FILE:-configs/client/shadowrocket_link.txt}"
 SERVER_CONFIG="${SERVER_CONFIG:-configs/server/config.json}"
 OUTPUT_FILE="${OUTPUT_FILE:-configs/client/windows_vless_link.txt}"
