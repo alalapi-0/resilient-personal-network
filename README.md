@@ -17,7 +17,7 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 
 ## 当前阶段
 
-12 月 21 日，所有者指定的东京手动 VPS 已部署为当前节点。Mac 的 Shadowrocket 与家庭 Linux 生产代理出口已核对匹配该节点；日常 `ssh lab-linux`、`rpn-vps` 和 Tailscale 备用入口可用。双端同步的设备通道登记仍指向更换前的管理实例，尚未完成迁移。真实地址和凭据只留在受保护位置。此前大阪节点的验收记录保留在下文。
+12 月 21 日，所有者指定的东京手动 VPS 已部署为当前节点。Mac 的 Shadowrocket 与家庭 Linux 生产代理出口已核对匹配该节点；日常 `ssh lab-linux`、`rpn-vps` 和 Tailscale 备用入口可用。RPR 设备通道登记已改绑东京。LFS 文件中继仍使用已过期的旧公开证书和旧 peer，东京资格已恢复，公开 runtime 尚未安装。真实地址和凭据只留在受保护位置。此前大阪节点的验收记录保留在下文。
 
 11 月 20 日，Mac 的 Shadowrocket 通过 IPv4、家庭 Linux 通过 IPv6 使用新的大阪 VPS。日常 `ssh lab-linux` 及家庭反向隧道也已迁到新机，独立 Tailscale 管理和原 `lab-root` RemoteControl 已验收。旧 VPS 保留在账号内，当前阻止下一笔自动创建。[家庭代理验收](docs/39_home_proxy_and_vultr_candidate.md#家庭-linux-正式采用) · [管理 SSH 和 lab-root 恢复](docs/lab-rotation-current.md) · [各项目与设备](docs/node-consumers-current.md)
 
