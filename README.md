@@ -17,7 +17,7 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 
 ## 当前阶段
 
-12 月 21 日，所有者指定的东京手动 VPS 已部署为当前节点。Mac 的 Shadowrocket 与家庭 Linux 生产代理出口已核对匹配该节点；日常 `ssh lab-linux`、`rpn-vps` 和 Tailscale 备用入口可用。RPR 设备通道登记已改绑东京。LFS 文件中继的东京资格已恢复，公开 runtime 已安装且保持停用；Mac/Linux 现用 peer 仍指向旧中继，生产登记入口仍关闭。真实地址和凭据只留在受保护位置。此前大阪节点的验收记录保留在下文。
+12 月 21 日，所有者指定的东京手动 VPS 已部署为当前节点。Mac 的 Shadowrocket 与家庭 Linux 生产代理出口已核对匹配该节点；日常 `ssh lab-linux`、`rpn-vps` 和 Tailscale 备用入口可用。RPR 设备通道登记已改绑东京。所有者确认 VPN 链路恢复后本阶段即可交付；LFS 文件中继改由其他 Agent 继续。Linux 文件 proxy 公开绑定仍停在 2026-10-22 写下、2026-10-28 到期的旧代际，这是过时登记，不能当成当前文件凭据结论。阶段证据见 [东京 VPN 阶段报告](docs/44_tokyo_vpn_phase_report.md)。真实地址和凭据只留在受保护位置。此前大阪节点的验收记录保留在下文。
 
 11 月 20 日，Mac 的 Shadowrocket 通过 IPv4、家庭 Linux 通过 IPv6 使用新的大阪 VPS。日常 `ssh lab-linux` 及家庭反向隧道也已迁到新机，独立 Tailscale 管理和原 `lab-root` RemoteControl 已验收。旧 VPS 保留在账号内，当前阻止下一笔自动创建。[家庭代理验收](docs/39_home_proxy_and_vultr_candidate.md#家庭-linux-正式采用) · [管理 SSH 和 lab-root 恢复](docs/lab-rotation-current.md) · [各项目与设备](docs/node-consumers-current.md)
 
@@ -858,9 +858,9 @@ EXPECTED_EXIT_IP="<你的_VPS_IP>" bash scripts/check_macos_singbox.sh
 依据：README 当前阶段与本地 fixture 边界。active 仅为仓库维护生命周期，不声称节点在线或已部署。
 
 Status: active
-Objective: 维护多系统网络接入与本地客户端配置生成工具
-Phase: 多系统接入与操作说明整理
-Next action: 维护多系统接入说明，并以本机隔离 fixture 核对客户端生成；真实网络连通与 VPS 操作仍须单独授权
+Objective: 维护当前东京节点上的多系统网络接入与本地客户端配置生成工具
+Phase: 东京手动节点 VPN 已交付
+Next action: 文件中继由其他 Agent 继续；先核 Linux 文件 proxy 公开绑定期过时问题，不把 2026-10-28 当成当前凭据结论
 
 
 ## SSH 采用脚本的恢复安全（2026-11-16）
