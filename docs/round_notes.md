@@ -279,6 +279,20 @@ Round 0.6：建立 `subscriptions/` 目录与服务质量评估模板。
 7. 已将远端生成片段从 `set -euo pipefail` 调整为 `set -eu`，减少 Windows OpenSSH 管道执行时的兼容性问题。
 8. 已改为先把远端脚本编码为 base64，再通过 SSH 让 VPS 解码执行，避免 Windows PowerShell 5.1 管道改写换行导致 `set` 解析失败。
 
+## 2026-11-15 VPN/VPS关联维修事件
+
+本次总任务已按所有者要求纠正回RPR的MLPA-20261025；LFS承担文件/中继组件，RPN仅承担VPN/VPS基础网络。见[分工说明](mac-linux-repair-20261115/PLAN.md)、[总执行入口指针](mac-linux-repair-20261115/GOAL_PROMPT.md)及[静态观察](mac-linux-repair-20261115/FINDINGS.md)。本仓库尚无本轮运行配置变更，旧节点工作及原Round记录保留；不复制总Goal进度或冒称已修复。
+
+## 2026-11-18 更换节点
+
+所有者销毁原实例并新建 VPS 后，本仓库完成了新节点的服务端部署以及 Linux、Mac 两端的接入。运行状态以 [README](../README.md) 的“2026-11-18 更换节点”为准，这里只记过程要点：
+
+1. 服务端沿用 10 月 28 日已验证的组合与安装包（Xray v26.10.21 安装后转 sing-box 1.14.4），安装包哈希与当时记录一致；部署脚本的 81 项单元测试先行通过。
+2. 握手目标 `www.microsoft.com` 从 VPS 用 curl 默认的 HTTP/2 请求会超时，但 TLS 1.3 握手三次均成功。判断握手目标是否可用应看 TLS 握手，不看 HTTP 状态码。
+3. `activate_linux_node.py` 只支持首次安装。本次用一次性脚本完成 Linux 的节点变更：预检只读、事务脱离终端运行、验证失败自动回滚，执行前在 Linux 上用桩命令跑过 16 项沙箱用例。脚本与用例保存在被忽略的 `logs/new-vps-20261118/scripts/`，尚未整理为仓库内的通用入口。
+4. Mac 到 Linux 的 Tailscale 路径当时只有中继、未建立直连，SSH 出现过一次连接超时。较长的远端脚本改为上传并核对哈希后脱离会话运行，再读日志。
+5. Mac 的旧活动配置里，AI 域名规则指向配置内的 `proxy` 策略组，组成员写死为旧节点名，所以只导入并选中新节点不够。Shadowrocket 手册说明配置文件里的本地节点只是兼容写法，不应用来添加节点。本次改为：节点走分享链接，配置文件不含节点、策略组按名称引用它；两者都经应用自带的链接接口交付（`vless://`、`shadowrocket://config/add/`、`shadowrocket://select?s=`）。连接与验证放在同一条命令里，验证失败即断开，并设了自动断开的保险定时器。
+
 ## 待确认问题
 1. 节点命名规则是否采用“地区-城市-序号”固定格式？
 2. 后续 CLI 倾向 Bash 还是 Python 实现？

@@ -20,6 +20,7 @@ SOURCES = (
     'scripts/test_client_generation.sh', 'scripts/lib/client_fixture_result.py',
     'scripts/lib/storage_runtime.sh', 'scripts/external-sing-box',
     'scripts/lib/storage_runtime_macos.sh', 'scripts/lib/linux_storage_runtime.py',
+    'scripts/lib/registered_runtime.py',
     'scripts/generate_singbox_config.sh', 'scripts/generate_shadowrocket_link.sh',
     'scripts/generate_shadowrocket_config.sh', 'scripts/generate_shadowrocket_macos_config.sh',
     'scripts/validate_client_artifacts.sh', 'scripts/validate_xray_config.sh',
@@ -55,6 +56,17 @@ def code_snapshot(root):
     return files, digest.hexdigest()
 
 
+def registered_mac_binary():
+    if sys.platform != 'darwin':
+        return None
+    spec = importlib.util.spec_from_file_location('rpn_registered_identity', ROOT / 'scripts/lib/registered_runtime.py')
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    if not guard.registration_present():
+        return None
+    return guard.verify(ROOT)[1]
+
+
 def optional_hash(path):
     try:
         if sys.platform == 'linux':
@@ -65,8 +77,12 @@ def optional_hash(path):
             guard = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(guard)
             guard.canonical(path, executable=True)
+        elif sys.platform == 'darwin':
+            registered = registered_mac_binary()
+            if registered is not None and path != registered:
+                return None
         return sha_file(path)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return None
 
 
@@ -133,6 +149,13 @@ def build_result(events, valid, exit_code, before, after, binary_before, binary_
 
 
 def main():
+    global BINARY
+    try:
+        registered = registered_mac_binary()
+        if registered is not None:
+            BINARY = registered
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        pass  # Fixture guard will fail closed and retain the storage-stage failure.
     started = datetime.now(timezone.utc).isoformat()
     run_id = str(uuid4())
     before = after = binary_before = binary_after = None

@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Advance one accepted Vultr order; no create/delete operations or configurable command strings."""
+import argparse
+import base64
+from datetime import datetime
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+SCRIPTS=Path(__file__).resolve().parent
+sys.path.insert(0,str(SCRIPTS))
+import rotation_deploy_manage as management
+import rotation_deploy_home as home
+import rotation_deploy_server as server
+import rotation_deploy_setup as setup
+import rotation_deploy_trust as trust
+import vultr_candidate as cloud
+from lib import patrol_transport, secure_client, vps_registry as reg
+
+STAGES=('boot_trust','server','home_test','early_management','home_stage','home_apply','home_patrol','mac',
+        'management','mac_patrol','home_evidence','desktop_restore','device_exports','notification_center','home_heartbeat','heartbeat_retire','ready')
+HOME_OWNER_CHECK='exec /usr/bin/python3 -I -B "$HOME/.local/lib/rpn-rotation/rotation_home_probe.py" owner-status'
+
+
+class Blocked(Exception):
+    pass
+
+
+class Pending(Exception):
+    pass
+
+
+def need(ok):
+    if not ok:
+        raise Blocked()
+
+
+def cli(name,args,timeout,data=None):
+    return setup.capture(['/usr/bin/python3','-I','-B',str(SCRIPTS/name),*map(str,args)],data,timeout)
+
+
+def current(root):
+    with reg.locked(root):
+        receipt=cloud.read_receipt(root)
+    need(receipt and receipt['state']=='accepted' and receipt.get('instance_id'))
+    return receipt
+
+
+def store(root, name, value):
+    reg.replace(root,name,reg.encode(value))
+
+
+def private_sub(root,name):
+    p=root/name
+    p.mkdir(mode=0o700,exist_ok=True)
+    return reg.root_directory(p)
+
+
+def read(root,name):
+    return reg.decode(reg.read_public(root/name)) if name==reg.REGISTRY else json.loads(reg.read_public(root/name))
+
+
+def frozen(root,name,raw):
+    target=root/name
+    if target.exists() or target.is_symlink():
+        need(reg.read_public(target)==raw)
+    else:
+        reg.replace(root,name,raw)
+
+
+def login(ssh):
+    cmd='test "$(id -u)" -eq 0 && printf verified'
+    need(setup.capture(ssh+[cmd])==b'verified')
+
+
+def enrolled_home(mesh):
+    probe=setup.command(b"""from pathlib import Path
+import socket,os,sys
+assert os.getuid()>0 and socket.gethostname().split('.')[0]=='lab-root'
+p=Path('/usr/local/sbin/rpn-rotation-activate');assert p.is_file() and p.stat().st_uid==0
+import subprocess
+assert subprocess.run(['/usr/bin/sudo','-n','-l',str(p)],capture_output=True).returncode==0
+print(Path('/etc/machine-id').read_text().strip())
+""")
+    ident=setup.capture(mesh+[probe]).decode().strip()
+    need(re.fullmatch('[a-f0-9]{32}',ident))
+    return ident
+
+
+def sign(txn, machine):
+    entry,_=reg.load()
+    issued=int(time.time())
+    # ssh-keygen does not implement macOS UseKeychain itself. Launch a short-lived
+    # isolated agent around just the designated identity; the login agent is untouched.
+    worker = """import os,subprocess,sys
+key,namespace=sys.argv[1:]
+r=subprocess.run(['/usr/bin/ssh-add','--apple-use-keychain',key],stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=8)
+if r.returncode:sys.exit(1)
+os.execv('/usr/bin/ssh-keygen',['ssh-keygen','-Y','sign','-f',key+'.pub','-n',namespace])
+"""
+    signed=setup.capture(['/usr/bin/ssh-agent','-t','25','/usr/bin/python3','-I','-B','-c',worker,
+                          entry['identity_file'],home.NAMESPACE],home.message(txn,issued,machine),20)
+    need(signed.startswith(b'-----BEGIN SSH SIGNATURE-----'))
+    return dict(generation=txn,issued=issued,signature=base64.b64encode(signed).decode())
+
+
+def owner_clear(mesh):
+    result=json.loads(setup.capture(mesh+[HOME_OWNER_CHECK],timeout=30))
+    need(result.get('owner')=='clear')
+
+
+def management_mode():
+    _, registry_sha=reg.load()
+    source=(SCRIPTS/'adopt_home_linux_node.py').read_bytes()
+    mesh=patrol_transport.ssh_argv()
+    try:
+        old=json.loads(setup.capture(mesh+[setup.command(source,['inspect-link',registry_sha])],timeout=18))
+        need(isinstance(old,dict) and len(old.get('addresses',[]))==2)
+        need(setup.capture(patrol_transport.verified_backup_argv()+[
+            'test "$(hostname -s)" = lab-root && printf verified'],timeout=12)==b'verified')
+        return 'existing'
+    except (Blocked,ValueError,RuntimeError,OSError,subprocess.SubprocessError):
+        fallback=json.loads(cli('rotation_management.py',['preflight-offline'],35))
+        need(fallback=={'status':'verified','mode':'independent_mesh','previous_socket':'not_required'})
+        return 'independent_mesh'
+
+
+def preflight(root):
+    server.validate_release(read(root,'rotation-release.json'))
+    management_mode()
+    mesh=patrol_transport.ssh_argv()
+    machine=enrolled_home(mesh)
+    packet=sign('0'*64,machine)
+    entry,_=reg.load()
+    pub=Path(entry['identity_file']+'.pub').read_text().split()[:2]
+    # Exercise the actual signer and independent remote verifier without
+    # launching a root transaction or granting this sentinel any authority.
+    program=b"""import base64,hashlib,json,os,pathlib,pwd,subprocess,sys,tempfile
+p=json.load(sys.stdin)
+assert hashlib.sha256(pathlib.Path('/usr/local/sbin/rpn-rotation-activate').read_bytes()).hexdigest()==p['helper_sha']
+with tempfile.TemporaryDirectory() as d:
+ signer=pathlib.Path(d)/'signers'; sig=pathlib.Path(d)/'signature'; user=pwd.getpwuid(os.getuid()).pw_name
+ signer.write_text(user+' namespaces="'+p['ns']+'" '+p['key']+chr(10))
+ sig.write_bytes(base64.b64decode(p['signature'],validate=True))
+ msg=base64.b64decode(p['message'],validate=True)
+ subprocess.run(['/usr/bin/ssh-keygen','-Y','verify','-f',str(signer),'-I',user,'-n',p['ns'],'-s',str(sig)],
+                input=msg,check=True,capture_output=True,timeout=5)
+ print('signature_verified')
+"""
+    proof=dict(key=' '.join(pub),ns=home.NAMESPACE,signature=packet['signature'],
+               message=base64.b64encode(home.message(packet['generation'],packet['issued'],machine)).decode(),
+               helper_sha=hashlib.sha256((SCRIPTS/'rotation_deploy_home.py').read_bytes()).hexdigest())
+    need(setup.capture(mesh+[setup.command(program)],reg.encode(proof),15).strip()==b'signature_verified')
+
+
+BOOT_GRACE_SECONDS=300
+
+
+def candidate_age_seconds(item, now=None):
+    stamp=item.get('date_created')
+    if not isinstance(stamp,str) or not stamp:
+        return None
+    try:
+        created=datetime.fromisoformat(stamp.replace('Z','+00:00'))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        return None
+    return int((now or time.time())-created.timestamp())
+
+
+def exact_candidate(receipt):
+    api=cloud.API(cloud.token())
+    item=cloud.unique_candidate(api.rows('/instances','instances'),receipt)
+    if not item or item.get('power_status')!='running' or item.get('server_status')!='ok':
+        raise Pending()
+    need(item['id']==receipt['instance_id'])
+    age=candidate_age_seconds(item)
+    # A newly created instance commonly needs several minutes before SSH answers.
+    if age is not None and age < BOOT_GRACE_SECONDS:
+        raise Pending()
+    v4,v6=(cloud.address(item.get(k),f) for k,f in [('main_ip',4),('v6_main_ip',6)])
+    if not all(a and a.is_global for a in (v4,v6)):raise Pending()
+    return dict(schema=1,ipv4=str(v4),ipv6=str(v6),ssh_port=socket.getservbyname('ssh','tcp'))
+
+
+def boot(folder,receipt):
+    c=exact_candidate(receipt)
+    frozen(folder,'candidate.json',reg.encode(c))
+    entry,_=reg.load()
+    path=folder/'known_hosts'
+    if not path.exists():
+        secret=trust.enrollment_secret(receipt['order_tag'],secure_client.MacKeychain(),False)
+        pub=trust.handshake(c['ipv4'],c['ssh_port'],receipt['order_tag'],secret)
+        frozen(folder,'known_hosts',(''.join(addr+' '+pub+'\n' for addr in (c['ipv4'],c['ipv6']))).encode())
+    new=dict(entry,endpoint=c['ipv4'],username='root',ssh_port=c['ssh_port'],known_hosts_file=str(path))
+    frozen(folder,'ssh-config',reg.render(new))
+    login(setup.strict_ssh(folder/'candidate.json'))
+    # No future login needs the single-use public enrollment proof.
+    cleanup=b"""from pathlib import Path
+import os,sys,subprocess
+g=sys.argv[1];b=Path('/etc/ssh/rpn-boot-proof');d=Path('/etc/ssh/sshd_config.d/00-rpn-boot-proof.conf')
+assert os.geteuid()==0
+if d.exists():
+ assert not d.is_symlink() and d.read_text()=='Banner /etc/ssh/rpn-boot-proof\\n'
+ assert b.read_text().startswith('RPN-BOOT-V1 '+g+' ')
+ d.unlink()
+subprocess.run(['/usr/sbin/sshd','-t'],check=True)
+subprocess.run(['/usr/bin/systemctl','reload','ssh.service'],check=True)
+if b.exists():
+ assert not b.is_symlink() and b.read_text().startswith('RPN-BOOT-V1 '+g+' ')
+ b.unlink()
+"""
+    setup.capture(setup.strict_ssh(folder/'candidate.json')+[setup.command(cleanup,[trust.generation(receipt['order_tag'])])])
+    login(setup.strict_ssh(folder/'candidate.json'))
+
+
+def install_server(root,folder,gen):
+    c=read(folder,'candidate.json')
+    release=server.validate_release(read(root,'rotation-release.json'))
+    files={}
+    for f in server.FILES:
+        path=(SCRIPTS.parent/'templates'/f if f.endswith('.template') else SCRIPTS/f)
+        files[f]=base64.b64encode(path.read_bytes()).decode()
+    packet=dict(generation=gen,ipv4=c['ipv4'],release=release,files=files)
+    out=setup.capture(setup.strict_ssh(folder/'candidate.json')+
+                      [setup.command((SCRIPTS/'rotation_deploy_server.py').read_bytes())],
+                      json.dumps(packet).encode(),310)
+    need(out.strip()==b'dual_stack_verified')
+
+
+def home_worker(mesh, cmd, contents, timeout=140):
+    import stage_home_linux_node as stage
+    source=(SCRIPTS/'adopt_home_linux_node.py').read_bytes()
+    prog,adopt=stage.packet_sources(source)
+    worker=shlex.join(['/usr/bin/python3','-I','-B','-c',prog,'--worker',*cmd])
+    return json.loads(setup.capture(mesh+[worker],json.dumps(dict(contents,adopt=adopt)).encode(),timeout))
+
+
+def home_stage(path, management_first=False, attempt=0):
+    node=setup.export_node(path)
+    cfg=secure_client.derive_profiles(node)['profiles']['singbox-linux-tun']
+    need(type(attempt)==int and 0<=attempt<=3)
+    if attempt:
+        out, = [x for x in cfg['outbounds'] if x['type']=='vless']
+        selector, = [x for x in cfg['outbounds'] if x['type']=='selector' and x['tag']=='proxy']
+        old=out['tag']; new=old+'-attempt-'+str(attempt)
+        need(selector['default']==old and old in selector['outbounds'])
+        selector['outbounds']=[new if item==old else item for item in selector['outbounds']]
+        selector['default']=out['tag']=new
+    c=read(path.parent,path.name)
+    entry, pin=reg.load()
+    need((entry['endpoint']==node['host'])==management_first)
+    out=home_worker(patrol_transport.ssh_argv(),['stage'],dict(config=cfg,addresses=[c['ipv4'],c['ipv6']],registry=pin,management_first=management_first))
+    txn=out.get('generation','')
+    need(out.get('profiles')=='checked' and re.fullmatch('[a-f0-9]{64}',txn))
+    return txn
+
+
+class RolledBack(Exception):
+    pass
+
+
+def service_state(mesh,txn):
+    # Scope all observations to this transaction and production service.
+    need(re.fullmatch('[a-f0-9]{64}',txn))
+    prog=b"""import json,subprocess,sys
+def get(unit,prop):
+ r=subprocess.run(['/usr/bin/systemctl','show','--property='+prop,'--value',unit],capture_output=True,timeout=4)
+ if r.returncode:raise ValueError()
+ return r.stdout.decode().strip()
+g=sys.argv[1][:16]
+units=['rpn-home-apply-'+g+'.service','rpn-home-restore-'+g+'.timer','rpn-home-restore-'+g+'.service']
+print(json.dumps(dict(inactive=all(get(u,'ActiveState') in ('inactive','failed') for u in units),
+                      invocation=get(sys.argv[2],'InvocationID'))))
+"""
+    from adopt_home_linux_node import UNIT
+    result=json.loads(setup.capture(mesh+[setup.command(prog,[txn,UNIT])],timeout=15))
+    need(type(result.get('inactive')) is bool and re.fullmatch('[a-f0-9]{32}',result.get('invocation','')))
+    return result
+
+
+def home_apply(txn,staged,invocation):
+    from finish_home_linux_node import read_status
+    deadline=time.monotonic()+300
+    mesh=patrol_transport.ssh_argv()
+    state=read_status(mesh,txn,'',0)
+    if state.startswith('confirmed-'):
+        return
+    if state=='restored':raise RolledBack()
+    owner_clear(mesh)
+    if state=='pending':
+        packet=sign(txn,enrolled_home(mesh))
+        try:
+            launch=setup.capture(mesh+['/usr/bin/sudo -n /usr/local/sbin/rpn-rotation-activate'],
+                                 reg.encode(packet),35)
+            need(launch.strip()==b'home_transaction_launched')
+        except ValueError:
+            # An interrupted root launch may leave a prepared plan with no
+            # transient worker. A distinct, bounded same-order plan is safe only
+            # after both the guard window and an unchanged service invocation.
+            if time.time()-staged<330:raise Pending()
+            if (read_status(mesh,txn,'',0)=='pending' and
+                    service_state(mesh,txn)=={'inactive':True,'invocation':invocation}):
+                raise RolledBack()
+            raise
+    # A pending apply must be acknowledged promptly; the root worker otherwise
+    # rolls back independently of the Mac within its five-minute deadline.
+    while time.monotonic()+26<deadline:
+        state=read_status(mesh,txn,'',0)
+        if state.startswith('confirmed-'):return
+        if state=='restored':raise RolledBack()
+        if state.startswith('awaiting-'):
+            remaining=int(deadline-time.monotonic())
+            if remaining<5:raise Pending()
+            result=home_worker(patrol_transport.verified_backup_argv(),['confirm',txn],{},min(50,remaining))
+            need(result.get('confirmation')=='delivered')
+        time.sleep(1)
+    raise Pending()
+
+
+def home_patrol(txn,previous=None):
+    mesh=patrol_transport.ssh_argv()
+    args=['apply',txn,'--on-home']
+    if previous:args+=['--previous-egress-sha256',previous]
+    proc=setup.command((SCRIPTS/'refresh_home_patrol.py').read_bytes(),args)
+    report=json.loads(setup.capture(mesh+[proc],timeout=145))
+    need(report['formal_sample']['category']=='egress_match')
+
+
+def new_heartbeat(path):
+    # The user's installed sender follows the adopted household transport. It
+    # creates a dedicated signing identity once and keeps it on the home host.
+    sender=json.loads(cli('home_heartbeat.py',['install'],80))
+    need(sender.get('status')=='timer_enabled' and sender.get('linger') is True)
+    installed=json.loads(cli('rotation_home_heartbeat_deploy.py',['install','--candidate',path],95))
+    need(installed.get('status')=='installed')
+    sent=json.loads(cli('home_heartbeat.py',['check'],75))
+    need(sent.get('status')=='heartbeat_accepted')
+    received=json.loads(cli('rotation_home_heartbeat_deploy.py',['verify','--candidate',path],65))
+    need(received.get('status')=='received')
+
+
+def retire_heartbeat(root,folder,receipt):
+    previous=folder/'previous-vps.json'
+    entry=reg.decode(reg.read_public(previous))
+    active,_=reg.load()
+    need(entry['endpoint']!=active['endpoint'] and entry['known_hosts_file']!=active['known_hosts_file'])
+    try:
+        result=json.loads(cli('rotation_home_heartbeat_deploy.py',['retire','--registry',previous],75))
+        need(result.get('status') in ('absent','retired'))
+    except (ValueError,Blocked,subprocess.SubprocessError):
+        # The provider's explicit account/previous-ID deletion evidence may
+        # stand in for SSH retirement of a machine that no longer exists.
+        api=cloud.API(cloud.token())
+        result=cloud.maintenance_tick(api,root,inspect_only=True)
+        if result!={'state':'armed','generation':trust.generation(receipt['order_tag'])}:raise Pending()
+
+
+def step(root,folder,receipt,state):
+    stage=state['stage']; gen=trust.generation(receipt['order_tag'])
+    path=folder/'candidate.json'
+    extra={}
+    if stage=='boot_trust':
+        boot(folder,receipt)
+    elif stage=='server':
+        install_server(root,folder,gen)
+    elif stage=='home_test':
+        node=setup.export_node(path)
+        report=json.loads(cli('check_home_candidate.py',['--candidate',path,'--tailscale'],112,reg.encode(node)))
+        fam=report.get('address_families',[])
+        need(len(fam)==2 and all(f.get('passed') is True and f['cleanup']=='complete' for f in fam))
+        previous,_=reg.load()
+        need(previous['endpoint']!=read(folder,'candidate.json')['ipv4'])
+        early=management_mode()=='independent_mesh'
+        return dict(state,stage='early_management' if early else 'home_stage',management_first=early,
+                    previous_egress_sha256=hashlib.sha256(previous['endpoint'].encode()).hexdigest())
+    elif stage=='early_management':
+        need(state['management_first'])
+        owner_clear(patrol_transport.ssh_argv())
+        if management.result(folder,gen)!='verified':raise Pending()
+        previous=reg.decode(reg.read_public(folder/'previous-vps.json'))
+        need(hashlib.sha256(previous['endpoint'].encode()).hexdigest()==state['previous_egress_sha256'])
+    elif stage=='home_stage':
+        if not state['management_first'] and management_mode()=='independent_mesh':
+            return dict(state,stage='early_management',management_first=True)
+        txn=home_stage(path,state['management_first'],state.get('attempt',0))
+        details=service_state(patrol_transport.ssh_argv(),txn)
+        extra.update(home_txn=txn,home_staged_at=int(time.time()),home_invocation=details['invocation'])
+    elif stage=='home_apply':
+        try:home_apply(state['home_txn'],state['home_staged_at'],state['home_invocation'])
+        except RolledBack:
+            attempt=state.get('attempt',0)+1
+            need(attempt<=3)
+            return dict(state,stage='home_stage',attempt=attempt)
+    elif stage=='home_patrol':
+        home_patrol(state['home_txn'],state['previous_egress_sha256'] if state['management_first'] else None)
+    elif stage=='mac':
+        node=setup.export_node(path)
+        result=json.loads(cli('rotation_mac.py',['adopt','--candidate',path],160,reg.encode(node)))
+        need(result.get('status')=='verified')
+        export_dir=reg.root_directory(Path(result['export_dir']))
+        need(export_dir.parent==root)
+        extra['export_dir']=str(export_dir)
+    elif stage=='management':
+        if management.result(folder,gen)!='verified':raise Pending()
+        entry,_=reg.load(); need(entry['endpoint']==read(folder,'candidate.json')['ipv4'])
+    elif stage=='mac_patrol':
+        cli('install_patrol.py',['install','mac','--mac-proxy-candidate',path],115)
+    elif stage=='home_evidence':
+        cli('rotation_home_install.py',['--candidate',path,'--export-dir',state['export_dir']],140)
+    elif stage=='desktop_restore':
+        result=json.loads(cli('rotation_desktop.py',['restore','--incident',receipt['maintenance']['incident_id'],
+                                                    '--candidate',path],150))
+        need(result.get('status') in ('no_guard_exit','desktop_verified'))
+    elif stage=='device_exports':
+        from refresh_device_profiles import refresh
+        refresh(path)
+    elif stage=='notification_center':
+        result=json.loads(cli('rotation_mail_deploy.py',['install','--candidate',path],130))
+        need(result.get('status')=='notification_center_verified' and result.get('delivery') in
+             ('smtp_configured','waiting_for_configuration'))
+    elif stage=='home_heartbeat':
+        new_heartbeat(path)
+    elif stage=='heartbeat_retire':
+        retire_heartbeat(root,folder,receipt)
+    elif stage=='ready':
+        return state
+    else:
+        raise Blocked()
+    return dict(state,stage=STAGES[STAGES.index(stage)+1],**extra)
+
+
+def advance(root, expected_generation=None):
+    receipt=current(root)
+    gen=trust.generation(receipt['order_tag'])
+    need(expected_generation is None or expected_generation==gen)
+    # Manual historical orders have their own independently verified VNC trust
+    # and acceptance receipts. Never generate new startup credentials for them.
+    if not isinstance(receipt.get('maintenance'),dict) or not receipt['maintenance'].get('incident_id'):
+        return dict(status='blocked',stage='manual_generation',generation=gen)
+    path=private_sub(private_sub(root,'rotation-deploy'),gen)
+    fd=os.open(path/'advance.lock',os.O_NOFOLLOW|os.O_CREAT|os.O_RDWR,0o600)
+    with os.fdopen(fd,'r+b') as lock:
+        meta=os.fstat(fd)
+        need(meta.st_uid==os.getuid() and stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode)==0o600 and meta.st_nlink==1)
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:return dict(status='pending',stage='running',generation=gen)
+        state=read(path,'progress.json') if (path/'progress.json').exists() else {'generation':gen,'stage':'boot_trust'}
+        stage=state.get('stage')
+        need(state.get('generation')==gen and stage in STAGES)
+        try:
+            need(current(root)==receipt)
+            new=step(root,path,receipt,state)
+            need(current(root)==receipt)
+            if new!=state:store(path,'progress.json',new)
+            return dict(status='ready' if new['stage']=='ready' else 'pending',stage=new['stage'],generation=gen)
+        except Exception as exc:
+            return dict(status='pending' if isinstance(exc,(Pending,subprocess.TimeoutExpired)) else 'blocked',
+                        stage=stage,generation=gen)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('action',choices=['advance','preflight'])
+    p.add_argument('--generation',help='expected maintenance generation')
+    args=p.parse_args()
+    gen=None
+    try:
+        root=reg.default_root();receipt=current(root);gen=trust.generation(receipt['order_tag'])
+        need(args.generation is None or args.generation==gen)
+        if args.action=='advance': report=advance(root,gen)
+        else:
+            preflight(root);report=dict(status='ready',stage='preflight',generation=gen)
+    except Exception:
+        report=dict(status='blocked',stage='preflight' if args.action=='preflight' else 'order')
+        if gen:report['generation']=gen
+    print(json.dumps(report,sort_keys=True))
+
+
+if __name__=='__main__':main()

@@ -1,0 +1,10 @@
+[Unit]
+Description=RPN half-hour proxy patrol
+
+[Timer]
+OnCalendar=*-*-* *:15,45:00
+AccuracySec=1s
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

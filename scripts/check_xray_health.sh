@@ -21,6 +21,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 # shellcheck source=lib/require_tty.sh
 source "$SCRIPT_DIR/lib/require_tty.sh"
+if [[ -n "$VPS_HOST" ]]; then
+  require_standalone_xray
+fi
 configure_ssh_auth_opts
 
 echo "== local server config =="

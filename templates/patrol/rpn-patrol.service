@@ -1,0 +1,11 @@
+[Unit]
+Description=RPN proxy patrol sample
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B %h/.local/lib/rpn-patrol/patrol.py run
+TimeoutStartSec=90s
+UMask=0077
+NoNewPrivileges=yes
+StandardOutput=null
+StandardError=null

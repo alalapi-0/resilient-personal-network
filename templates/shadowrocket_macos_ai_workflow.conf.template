@@ -53,6 +53,10 @@ DOMAIN-SUFFIX,wximg.com,direct
 DOMAIN-SUFFIX,wxab.cn,direct
 DOMAIN-SUFFIX,tenpay.com,direct
 DOMAIN-SUFFIX,wework.com,direct
+DOMAIN-SUFFIX,baidu.com,direct
+DOMAIN-SUFFIX,bdstatic.com,direct
+DOMAIN-SUFFIX,bdimg.com,direct
 GEOIP,CN,direct
 
-FINAL,proxy
+# Built-in PROXY follows the node selected on Shadowrocket's Home screen.
+FINAL,PROXY

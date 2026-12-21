@@ -21,3 +21,22 @@ JSON 入口记录实际所用二进制、代码与程序的前后 SHA-256、九�
 生成和 `check` 不代表连接。恢复不运行 sing-box `run`、不启动 mixed/TUN、代理或 VPN、不访问 VPS、不读取或导入真实配置和账号数据。真实 configs、连接密钥、backups、logs、exports、nodes 继续保护。README 的“当前阶段”是仓库摘要，活跃 VPS 配置仍是另一项敏感运行状态。
 
 运行时丢失时应先核实登记路径、官方资产与 manifest 的 SHA-256，再在独立安装步骤恢复；普通校验入口不自动重建，也不替换当前系统代理程序。源码及 Git 交付不包含程序、缓存、fixture 或真实配置。
+
+## 新 Mac 的显式登记
+
+没有原外盘的 Mac 可以登记自己的独立校验运行时。登记不会改系统代理，也不会启动 sing-box。Linux 路由及原 `storage_runtime_macos.sh` 保持不变；没有登记文件时仍执行原 Mac 外盘守卫。存在但无效的登记会拒绝运行，不回退旧盘或 PATH。
+
+先在独立安装步骤从官方固定版本资产安装并核对校验和。运行时根中应有 `sing-box`、`temp/` 和 `cache/`：根、Temp、Cache 权限均为 700，二进制归当前用户所有且可执行，不得允许组或其他用户写入。全部路径及祖先不得是符号链接，祖先不得允许非所有者写入。程序版本须与现有生成器的 schema 验证边界相符。
+
+登记文件固定在当前系统账户的 `~/Library/Application Support/resilient-personal-network/runtime.json`，父目录须预先建立且权限为 700，文件由显式命令以 600 创建。不会从 `HOME` 环境变量定位账户，不会自动建立目录、下载程序或覆盖旧登记。登记绑定当前仓库真实路径、UID、运行时真实路径、程序 SHA-256 和版本。
+
+```bash
+python3 -I scripts/lib/registered_runtime.py register \
+  --project "$(pwd -P)" \
+  --runtime "<已经安装并核验的运行时绝对路径>" \
+  --sha256 "<已核验程序的SHA256>" --version "<固定版本>"
+bash scripts/external-sing-box version
+bash scripts/test_client_generation.sh --json
+```
+
+普通校验每次重新核对路径、所有权、权限、SHA-256 和实际版本。`SING_BOX_BIN` 仅接受登记程序或当前仓库 wrapper 的精确路径；空值选择登记程序。修改、丢失、换 UID、换 checkout、错误版本或不安全目录均退出 78。移动仓库或升级程序前应明确审核并重新登记，不应手工篡改校验结果或静默回退。JSON fixture 报告记录实际登记程序指纹，并将登记校验源码纳入代码指纹。测试仍仅使用占位配置，成功不代表真实节点连通或客户端已接入。

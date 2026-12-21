@@ -6,6 +6,8 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 
 > **说明**：这不是 Web/App 前端项目，没有 `npm run dev` 或本地开发服务器。所有操作通过 Bash 脚本在终端执行；真实配置与密钥保存在本地 `configs/`（已被 `.gitignore` 忽略），不会提交到 Git。
 
+新节点如果要求凭据不落普通明文文件，请使用 [加密凭据部署流程](docs/31_secure_new_node.md)。该入口复用现有模板，把服务端凭据交给 systemd、Mac 待导入配置交给 Keychain；旧的文件生成、拉取和备份入口不能满足这个存储要求。生成或保存配置不代表客户端已经导入、连接或切换。
+
 ## 项目名称
 **resilient-personal-network**（个人网络通道韧性管理仓库）
 
@@ -14,6 +16,46 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 本项目强调“工程化管理”，而不是“一次性脚本执行后就不再维护”。
 
 ## 当前阶段
+
+12 月 21 日，所有者指定的东京手动 VPS 已部署为当前节点。Mac 的 Shadowrocket 与家庭 Linux 生产代理出口已核对匹配该节点；日常 `ssh lab-linux`、`rpn-vps` 和 Tailscale 备用入口可用。双端同步的设备通道登记仍指向更换前的管理实例，尚未完成迁移。真实地址和凭据只留在受保护位置。此前大阪节点的验收记录保留在下文。
+
+11 月 20 日，Mac 的 Shadowrocket 通过 IPv4、家庭 Linux 通过 IPv6 使用新的大阪 VPS。日常 `ssh lab-linux` 及家庭反向隧道也已迁到新机，独立 Tailscale 管理和原 `lab-root` RemoteControl 已验收。旧 VPS 保留在账号内，当前阻止下一笔自动创建。[家庭代理验收](docs/39_home_proxy_and_vultr_candidate.md#家庭-linux-正式采用) · [管理 SSH 和 lab-root 恢复](docs/lab-rotation-current.md) · [各项目与设备](docs/node-consumers-current.md)
+
+Mac 已安装家庭代理换机协调器，每小时 20、50 分核对。机主删除对应旧机后，下一宗经家庭网络确认的新故障才可触发购买。[全局维护计划与实机验收](docs/40_global_node_maintenance.md) · [查看状态或停用](docs/rotation-maintenance.md) · [执行 Agent 的 Goal Prompt](docs/41_global_node_goal_prompt.md)
+
+邮件通知中心部署在当前 VPS，随换机更新。家庭与 VPS 的联系中断由 VPS 独立判断，Mac 巡检告警和换机结果也交给邮件中心。已用正式测试邮件核对 SMTP 接受回执及收件箱送达。[邮件设置和实机验收](docs/mail-notification.md)
+
+Mac 和 lab-root 的半小时代理巡检已部署。运行入口、告警延迟及停用方法见[巡检维护说明](docs/proxy-patrol.md)，两端实机结果和通知回执见[第一阶段验收](docs/proxy-patrol-acceptance.md)。
+
+12 月 7 日定位了自 11 月 26 日起间歇出现的 `proxy_https_failed`：服务、节点、凭据与出口均正常，瓶颈是客户端到 VPS 的跨境路径（基线 RTT 148–285 毫秒并伴有丢包），TLS 握手曾达 5.35 秒并出现硬超时，因此告警是真实降级而非误报。已在 VPS 增加四项内核参数作为缓解，前像已备份、可一步回滚，但效果尚未证明，需在下一次劣化窗口判定。[定位证据、参数前像与回滚](docs/proxy-patrol-acceptance.md#2026-12-07-间歇-proxy_https_failed-定位与服务端缓解)
+
+11 月 19 日已在 lab-root 启用两个经本人确认的租房 Wi‑Fi 备用连接，并验证普通上网和代理出口。事件记录、自然断线验收及维护入口见[事件证据及恢复计划](docs/35_access_and_vps_recovery_plan.md)和[Goal 执行提示词](docs/36_access_and_vps_goal_prompt.md)。
+
+**Mac 日常连家中 Linux 用 `ssh lab-linux`，经当前登记的个人 VPS。** 需要独立备用通道时用 `ssh lab-linux-backup` 或 `ssh lab-linux-tailscale`，两者都走 Tailscale。编辑器已有的 `lab-linux-cursor` 别名也使用 VPS 主链路。普通 Wi-Fi 和手机 Wi-Fi 热点使用同一套命令；每次换网后新开连接即可。[实机验收及回滚](docs/37_backup_ssh_recovery_plan.md#mac-日常-ssh-主备入口) · [更换 VPS](docs/vps_registry.md#换机时一并迁移备用-ssh)
+
+11 月 19 日已恢复家中 Linux 到 VPS 的反向 SSH，并采用 IPv6 优先、同代 IPv4 回退。切换前后在 Kwai-Guest 上各新开三条普通 SSH 会话，平均按键回显由 895 降至 568 毫秒。当天早期记录中的 `lab-linux-backup` 是角色更名前的 VPS 入口。[原始测速](docs/37_backup_ssh_recovery_plan.md#生产采用与普通-ssh-按键复测)
+
+### 2026-11-18 更换节点
+
+原节点所在实例已由所有者销毁并新建一台 VPS。本次按[加密凭据部署流程](docs/31_secure_new_node.md)在新 VPS 上首次安装，并接入 Linux。真实端点、凭据与节点名只保存在受保护位置，脱敏过程记录在本机被忽略的 `logs/new-vps-20261118/`。
+
+- **服务端**：先装固定版本 Xray v26.10.21 并在服务器内生成新凭据，再用 `switch_new_vps_backend.py` 转为官方 sing-box 1.14.4。凭据保存在 systemd 加密凭据库，单元名仍是 `rpn-xray.service`。`harden_new_vps.py` 已放行 IPv4 的 TCP 443 并改为仅密钥 SSH，加固后用全新连接复核通过。
+- **主机密钥**：ED25519 指纹从 Mac、Linux 两个独立网络位置以及服务器本机读取一致，固定在 `~/Library/Application Support/resilient-personal-network/known_hosts-new-vps-20261118`。所有者尚未在云控制台核对，所以没有写入全局 `~/.ssh/known_hosts`；项目脚本连接新 VPS 时用 `SSH_KNOWN_HOSTS_FILE` 指向该文件。
+- **Mac**：用登记的 sing-box 1.12.3 做隔离测试，出口匹配新节点、代理内 DNS 通过、OpenAI API 401、`chatgpt.com` 200，随后存入项目 Keychain 的新条目。Shadowrocket 经它自带的链接接口接入（本机的 Computer Use 被团队管理员关闭，没有做界面自动化）：节点链接在进程内交付，另安装一份不含凭据、策略组按名称引用该节点的配置，再按名称选中并连接。连接后验证：策略组路径与 FINAL 路径的出口均为新节点，OpenAI API 401、Google 204、GitHub 200、百度 200，国内出口直连，Tailscale 保持连接。活动配置和节点字段没有在应用界面里目视核对，结论来自出口测试。
+- **Linux**：新配置存入 keyring 的独立条目，旧条目未读取。用实际的 sing-box 1.13.14 隔离测试通过后，由所有者输入 sudo 运行一次性切换事务：只替换非秘密登记并启动 `linux-agent-network.service`，带自检与自动回滚。独立 SSH 复核：出口经两个来源核对匹配新节点，OpenAI API 401、Google 204、GitHub 200，管理路由仍为 `tailscale0`；国内直连只有一个来源的证据。回退入口是 Linux 上的 `~/.local/state/rpn-node-switch-20261118/rollback-node-switch.sh`。
+- **Codex 与备用 SSH 恢复**：Linux 的 OpenAI API 401、ChatGPT HTTPS 200 且 TLS 校验通过后，Codex 桌面与原 RemoteControl host 已恢复，原生请求已接受；游戏任务已完成停止处理；通过公开 Goal API 独立读回 `paused`，原会话处于 idle，专属测试进程清理完成。新 VPS 已采用原用途的 `lab-ssh-tunnel` 受限账户，仅开放反向回环端口，保留 root SSH 策略；使用已有 ECDSA 公开身份，未读取或迁移私钥。Linux 原备用隧道服务已采用新公开 transport 并启动；独立 Mac 两跳登录核对主机、UID 和根盘身份通过。日常 SSH Include 与 doctor pin 已采用新 release，`doctor --backup` 返回 `ssh_ready`、两跳认证成功、`physical-direct`、清理完成。Cursor 是否重新启动不在本轮已验收范围。
+- **Codex 补丁与恢复验收**：已从 `26.1111.21308` 升级至官方签名候选 `26.1111.71025`，完整安装镜像、元数据、安装脚本及 dpkg 生成的 MD5 记录均核对通过。本次使用一次性兼容事务处理 APT 3.2.1 本地包模拟及生成控制文件差异，保留运行中保护、依赖预演的禁止下载约束和回滚检查；原固定摘要更新入口及 sudo 规则未修改。重新通过 Linux DNS、OpenAI API 401、ChatGPT HTTPS 200 与 TLS 校验后启动新版桌面，原 lab-root RemoteControl 登记的两个原会话原生读取均成功。游戏及恢复任务的 Goal 再次读回 `paused`，会话 idle，未自动续跑。维护期间临时 SSH 限制已按原字节撤除；代理、Tailscale、SSH 和用户备用隧道保持原进程。
+- **统一 VPS 入口**：非秘密实例登记和未来更换流程见 [VPS 全局登记](docs/vps_registry.md)。Mac 的中央登记与派生 `rpn-vps` 别名已采用，严格主机校验下登录成功，原 `lab-linux` 等 SSH 别名解析保留；Mac/Linux 全局 Agent 入口规则也已同步。后续换 VPS 先核验新主机公钥及已有身份引用，以当前登记 SHA 做 CAS 显式刷新，再从 checked `load()` 结果生成新的不可变备用 transport release，分别验收 VPS 受限账户、Linux 隧道、两跳 SSH 与各设备代理。登记本身不自动部署或迁移设备 profile。
+- **未做与遗留**：账号登录未测试。手机的 sing-box 1.14.4 配置已在 11 月 5 日版本的基础上只换节点字段重新生成，用官方 1.14.4 核心通过 `check` 与回环隔离测试，交付在下载目录等待所有者导入；手机实机的 Wi-Fi 与蜂窝网络均未验证。其他设备尚未处理。常规节点变更事务（R6）仍未实现，本次的切换脚本是一次性的。macOS 模板仍把节点写进配置文件的 `[Proxy]` 段，这种“本地节点”写法正是 10 月 29 日 REALITY 字段丢失的来源；本次用的是一次性的无凭据变体，模板、派生代码与校验脚本尚未同步。Shadowrocket 里旧节点和旧配置仍保留，未删除。
+
+### 2026-11-15 VPN/VPS 子范围与总任务归属
+
+所有者已纠正：本仓库负责VPN/代理、VPS基础网络及基础SSH；Mac与Linux全部连接修复继续归remote-project-review的MLPA-20261025总任务，文件与中继组件归lan-file-share。总计划/Prompt及唯一总进度在RPR原有入口维护，不在本仓库另建Goal或复制总状态。此处[分工说明](docs/mac-linux-repair-20261115/PLAN.md)和[执行入口指针](docs/mac-linux-repair-20261115/GOAL_PROMPT.md)已纠正，原[诊断观察](docs/mac-linux-repair-20261115/FINDINGS.md)保留为静态证据。
+
+本仓库本轮仅完成诊断记录与职责文档修正，尚无VPN/VPS运行配置修改、采用、软件更新或PCH刷新。所有既有新节点/脚本改动保留。后续若实际涉及基础网络，直接修其配置生产者/消费者，机器参数从类型化配置与当前受信登记解析，并把真实变更、版本、验证、回退写回本仓库。
+
+### 既有维护阶段（保留原记录）
+
 当前处于 **多系统接入与操作说明整理阶段**：
 - 已建立目录结构与基础文档。
 - 已完成 VPS 基础初始化。
@@ -29,6 +71,14 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 - 本机 Linux 校验使用身份守卫保护的独立 sing-box 1.12.3；原 macOS 外盘守卫按原始字节保留。入口不回退 PATH 或仓库二进制，真实配置与密钥保持原位保护。
 
 本节是仓库维护阶段的唯一状态摘要，供所有者、开发 Agent 与 Hub 读取；已验收的运行时或维护阶段变化时更新。它不替代 VPS 活跃配置，不表示本轮重新验证过真实网络。Linux 和保留的 macOS 入口见 [存储维护](docs/storage_runtime.md)。
+
+2026-10-28 新节点接入验收：
+- 新 VPS 使用官方 sing-box 1.14.4 作为 VLESS/REALITY 服务端，凭据保存在 systemd 加密凭据库。服务单元仍沿用本次安装的 `rpn-xray.service` 名称，实际后端由受保护的 `secure-install.json` 登记；维护时不能据单元名称猜测内核。
+- 实测 Xray 26.10.21 与现有 sing-box 客户端发生 REALITY 握手不兼容，不能仅凭服务为 active 判定节点可用；参见[上游问题](https://github.com/SagerNet/sing-box/issues/4520)。`switch_new_vps_backend.py` 保留本次新节点凭据并转换服务端，同时为 sing-box 的接口监测保留所需 netlink 地址族，不授予 `CAP_NET_ADMIN`。
+- Linux 原有 sing-box 1.13.14 已启用新节点；独立 SSH 验收确认出口匹配、DNS 成功、Google HTTPS 204、OpenAI API 401、代理重启计数为 0，Tailscale 管理路径保留。401 只证明未登录 API 网络路径，不代表账号登录验收。原 Codex 桌面及其 app-server 保持退出，原有 5 个活动 Goal 已原生暂停。
+- Mac 2026-10-29 实机更新：所有者已导入并选中新节点，但活动配置的兜底规则为 `FINAL,DIRECT`；代理日志与两个 IP 查询对照确认相关请求走直连。已通过 Shadowrocket 原生规则编辑器把该规则改为 `FINAL,PROXY`，保留国内域名及 CN 直连。独立测试确认 IPinfo、ipify 出口均匹配新 VPS，普通 HTTPS 204、百度 200、OpenAI API 401；Chrome 原 IPinfo 页面刷新后也确认出口匹配。配置保存、原生客户端采用和浏览器出口现均已验证，账号认证未测试。新节点待用配置仍保存在本项目 Mac Keychain；本次修改未提交或推送。
+- 同日已把实机确认的 `FINAL,PROXY` 和现有百度直连规则同步到 macOS 模板及已交付的本地配置文件。Mac 检查入口与统一产物校验均会拒绝直连、缺失、重复或不在规则末尾的 FINAL；从项目 Keychain 再次派生时也使用更新后的模板。导入后仍需核对活动配置、首页所选节点与实际出口，不能仅凭本地校验宣称已采用。
+- 2026-10-28 晚间补证：Mac 明确经旧节点访问普通 HTTPS 和 OpenAI API 成功；旧 VPS 在原事故窗口持续记录接入连接。旧故障唯一根因仍未确认，不能按节点年龄或新节点恢复推断旧节点被封。完整证据、项目审计和 R1–R7 核心改进轮次见[故障复盘与改进计划](docs/32_resilience_plan_20261028.md)，可交给执行 Agent 的[实施提示词](docs/33_resilience_execution_prompt.md)已准备；这些轮次尚未实施。
 
 ```bash
 bash scripts/external-sing-box version
@@ -436,7 +486,7 @@ Shadowrocket 客户端：
 ```bash
 NODE_HOST="<你的_VPS_IP或域名>" \
 XRAY_REALITY_PUBLIC_KEY="<REALITY公钥>" \
-NODE_NAME="jp-tokyo-01" \
+NODE_NAME="<本次独立导出的显示名称>" \
 bash scripts/generate_shadowrocket_link.sh
 ```
 
@@ -447,11 +497,19 @@ bash scripts/generate_shadowrocket_link.sh
 ```bash
 NODE_HOST="<你的_VPS_IP或域名>" \
 XRAY_REALITY_PUBLIC_KEY="<REALITY公钥>" \
-NODE_NAME="jp-tokyo-01" \
+NODE_NAME="<本次独立导出的显示名称>" \
 bash scripts/generate_shadowrocket_macos_config.sh
 ```
 
 输出文件为 `configs/client/shadowrocket-macos.conf`，该文件包含真实节点信息并已被 `.gitignore` 忽略。模板规则请看 `templates/shadowrocket_macos_ai_workflow.conf.template`。
+
+macOS 模板使用 `FINAL,PROXY` 作为兜底，跟随 Shadowrocket 首页选择的节点；国内和百度域名保留直连。导入前运行以下检查，它会拒绝 `FINAL,DIRECT`，以及缺失、重复或不在规则末尾的 FINAL：
+
+```bash
+CONFIG_FILE=configs/client/shadowrocket-macos.conf bash scripts/check_shadowrocket_macos.sh
+```
+
+导入后确认应用内活动配置的最后一条规则仍为 `FINAL,PROXY`，再刷新 IP 查询页面核对预期出口。本地文件检查通过不替代应用内生效验证。
 
 导入前可以先验证链接字段：
 
@@ -792,7 +850,6 @@ EXPECTED_EXIT_IP="<你的_VPS_IP>" bash scripts/check_macos_singbox.sh
 - 中长期建议：保留并持续建设自建节点，作为备用与学习路线。
 - 详细策略请见：`docs/05_managed_provider_strategy.md`。
 - AI 工作流优先级分流策略请见：`docs/28_ai_workflow_priority.md`。
-
 
 ## Hub 当前管理映射
 

@@ -9,6 +9,12 @@ set -euo pipefail
 # 3) Windows 包只做安全的“准备、复制、下载、检查”，不直接篡改客户端内部数据库；
 # 4) 真实链接只能通过可信方式传输到 Windows 电脑。
 
+if [[ -z "${SOURCE_LINK_FILE:-}" || -z "${SERVER_CONFIG:-}" ]]; then
+  # shellcheck source=lib/require_tty.sh
+  source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/require_tty.sh"
+  require_standalone_xray
+fi
+
 SOURCE_LINK_FILE="${SOURCE_LINK_FILE:-configs/client/windows_vless_link.txt}"
 SERVER_CONFIG="${SERVER_CONFIG:-configs/server/config.json}"
 EXPORT_ROOT="${EXPORT_ROOT:-exports/windows-client}"
