@@ -577,6 +577,16 @@ def stage_tunnel(candidate, entry, stage):
     observed = step('status')
     if observed.get('family')!=family or observed['status'] not in ('previously_adopted','prepared'):
         raise FamilyManagementError('FAMILY_SOURCE_CHANGED')
+    # Do the packaging before an idle window opens. Loading this release here
+    # would run a real rotation tick, even when the Linux side stays untouched.
+    from install_rotation_maintenance import stage_tunnel_release
+    try:
+        mac = stage_tunnel_release()
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
+        raise FamilyManagementError('FAMILY_MAC_STAGE_UNCONFIRMED') from None
+    if mac not in ('current','staged'):
+        raise FamilyManagementError('FAMILY_MAC_STAGE_UNCONFIRMED')
+    latest(candidate)
     if observed['status']=='previously_adopted':
         try:
             pending = step('prepare')
@@ -592,7 +602,7 @@ def stage_tunnel(candidate, entry, stage):
     live = step('inspect-runtime')
     if live['status']!='predecessor_verified' or live.get('family')!=family:
         raise FamilyManagementError('FAMILY_SOURCE_CHANGED')
-    return dict(status='prepared',family=family)
+    return dict(status='prepared',family=family,mac_maintenance=mac)
 
 
 def upgrade_tunnel(candidate,entry,stage):
@@ -735,7 +745,8 @@ def main():
             if args.action=='stage-tunnel':
                 if args.via_current_backup or args.receipt:
                     raise FamilyManagementError('FAMILY_ACTION')
-                result=public_result(stage_tunnel(candidate,Entry(candidate),family_stage))
+                # Only the local builder can report the Mac candidate.
+                result=stage_tunnel(candidate,Entry(candidate),family_stage)
             elif args.action in ('upgrade-tunnel','inspect-window'):
                 if args.via_current_backup or args.receipt:
                     raise FamilyManagementError('FAMILY_INDEPENDENT_LINK_REQUIRED')

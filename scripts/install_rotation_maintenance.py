@@ -194,6 +194,29 @@ def scoped_source(repo, root, receipt):
     return tunnel_files(base,collect_files(repo))
 
 
+def stage_tunnel_release():
+    """Prebuild the exact Mac release without activating launchd's RunAtLoad job."""
+    root = registry.root_directory(registry.default_root() / 'rotation-maintenance')
+    path = Path.home() / 'Library' / 'LaunchAgents' / PLIST
+    service = 'gui/' + str(os.getuid()) + '/' + LABEL
+    repo = Path(__file__).resolve().parents[1]
+    with locked(root / 'install') as acquired:
+        require(acquired)
+        def snapshot():
+            require(ctl('print', service, check=False) == 0)
+            raw = registry.read_public(root / INSTALL_RECEIPT)
+            receipt = check_receipt(raw, root, path)
+            require(raw == registry.encode(receipt))
+            return receipt, scoped_source(repo, root, receipt)
+
+        before, contents = snapshot()
+        target = release(root, contents)
+        current, fresh = snapshot()
+        require(current == before and signature(fresh) == target.name)
+        verify_release(target, target.name)
+        return 'current' if target.name == before['release'] else 'staged'
+
+
 def manage(action):
     root = directory()
     agents = Path.home() / 'Library' / 'LaunchAgents'

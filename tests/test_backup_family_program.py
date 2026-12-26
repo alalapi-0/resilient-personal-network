@@ -290,6 +290,7 @@ class SingleAction(unittest.TestCase):
         mock(mac,'preflight',dict(status='current'))
         self.installed = mock(backup_family_linux,'maintenance_matches',True)
         self.update = mock(install,'manage',None)
+        self.build = mock(install,'stage_tunnel_release','staged')
         self.adopt = mock(manage,'run',dict(status='confirmed'))
         self.verify = mock(linux,'linux_stage',dict(status='current',live_exec=True,physical_socket=True,
                                                   linger=True,address_family='ipv6'))
@@ -314,8 +315,19 @@ class SingleAction(unittest.TestCase):
         planned = dict(status='prepared',family='ipv6',expected='1'*32)
         old = dict(status='previously_adopted',family='ipv6')
         self.assertEqual(self.prepare_only(before,old,planned,planned,before),
-                         dict(status='prepared',family='ipv6'))
+                         dict(status='prepared',family='ipv6',mac_maintenance='staged'))
+        self.build.assert_called_once_with()
         self.assertEqual(self.adopt.call_count,5)
+
+    def test_mac_staging_error_prevents_a_new_linux_proposal(self):
+        self.build.side_effect = ValueError('fixture')
+        with self.assertRaisesRegex(self.manage.FamilyManagementError,'MAC_STAGE_UNCONFIRMED'):
+            self.prepare_only(self.state,dict(status='previously_adopted',family='ipv6'))
+        self.assertEqual([c.args[0] for c in self.adopt.call_args_list],['inspect-runtime','status'])
+
+    def test_current_linux_never_builds_and_peer_cannot_claim_mac_installation(self):
+        self.assertEqual(self.prepare_only(dict(self.after,mac_maintenance='current')),self.after)
+        self.build.assert_not_called()
 
     def test_staging_resumes_by_reading_existing_proposal(self):
         planned = dict(status='prepared',family='ipv6',expected='1'*32)

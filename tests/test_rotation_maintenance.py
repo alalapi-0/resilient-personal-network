@@ -297,5 +297,80 @@ class WorkflowTests(unittest.TestCase):
                 install.verify_release(release, release.name)
 
 
+class StagingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        mask = os.umask(0o077)
+        self.addCleanup(os.umask,mask)
+        self.root = self.home/'rotation-maintenance'
+        self.root.mkdir(mode=0o700)
+        agents = self.home/'Library/LaunchAgents'
+        agents.mkdir(parents=True)
+        self.plist = agents/install.PLIST
+        self.record = self.root/install.INSTALL_RECEIPT
+        project = self.home/'sources'/install.PROJECT
+        native = self.home/'sources/remote-project-review/native'
+        for file in ({project/key for key in install.REQUIRED}
+                     | {project.parent/key for key in install.TUNNEL_FILES}
+                     | {native/name for name in ('__init__.py','ssh_backup_doctor.py')}):
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_bytes(b'# original\n')
+        self.old = install.release(self.root,install.collect_files(project,legacy=True))
+        data = install.plist_for(self.old)
+        self.plist.write_bytes(data)
+        self.record.write_bytes(install.registry.encode(dict(schema=1,release=self.old.name,
+                                  plist_sha256=install.hashlib.sha256(data).hexdigest())))
+        self.before = self.snapshot()
+        self.worker = native/'ssh_backup_runtime.py'
+        self.worker.write_bytes(b'# candidate\n')
+        (project/'scripts/vultr_candidate.py').write_bytes(b'# unrelated change\n')
+        def only_print(action,service,check):
+            self.assertEqual((action,service,check),('print','gui/'+str(os.getuid())+'/'+install.LABEL,False))
+            return 0
+        for guard in (patch.object(Path,'home',return_value=self.home),
+                      patch.object(install.registry,'default_root',return_value=self.home),
+                      patch.object(install,'__file__',str(project/'scripts/install_rotation_maintenance.py')),
+                      patch.object(install,'ctl',side_effect=only_print),
+                      patch.object(install,'stop_when_idle',side_effect=AssertionError)):
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def snapshot(self):
+        return [(p.stat().st_ino,p.read_bytes()) for p in (self.plist,self.record)]
+
+    def test_reuses_identical_tree_and_never_reloads_the_active_job(self):
+        self.assertEqual(install.stage_tunnel_release(),'staged')
+        target, = set((self.root/'releases').iterdir())-{self.old}
+        self.assertEqual((target/install.PROJECT/'scripts/vultr_candidate.py').read_bytes(),b'# original\n')
+        worker = target/'remote-project-review/native/ssh_backup_runtime.py'
+        self.assertEqual(worker.read_bytes(),b'# candidate\n')
+        stamp = worker.stat().st_ino
+        self.assertEqual(install.stage_tunnel_release(),'staged')
+        self.assertEqual(worker.stat().st_ino,stamp)
+        worker.write_bytes(b'# changed\n')
+        with self.assertRaises(ValueError):
+            install.stage_tunnel_release()
+        self.assertEqual(worker.read_bytes(),b'# changed\n')
+        self.assertEqual(self.before,self.snapshot())
+        install.verify_release(self.old,self.old.name)
+
+    def test_locked_or_changing_source_does_not_activate(self):
+        with install.locked(self.root/'install') as idle:
+            self.assertTrue(idle)
+            with self.assertRaises(ValueError):
+                install.stage_tunnel_release()
+        self.assertEqual(list((self.root/'releases').iterdir()),[self.old])
+        original = install.release
+        def change(*args):
+            target = original(*args)
+            self.worker.write_bytes(b'# successor\n')
+            return target
+        with patch.object(install,'release',side_effect=change),self.assertRaises(ValueError):
+            install.stage_tunnel_release()
+        self.assertEqual(self.before,self.snapshot())
+
+
 if __name__=='__main__':
     unittest.main()
