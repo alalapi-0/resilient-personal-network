@@ -228,6 +228,105 @@ if sys.stdin.readline().strip() == 'commit ' + pin:
                 rotation.Entry.doctor(None)
 
 
+class ManagementSessionTests(unittest.TestCase):
+    """Exercise actual framed pipes. Never start SSH or use a real registry."""
+    def setUp(self):
+        from lib import patrol_transport
+        self.stack=contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        use=self.stack.enter_context
+        self.candidate=(Path('/fixture'),{'manifest_sha256':'0'*64})
+        self.entry=Mock()
+        self.entry.login.return_value=('fixture','owner','f'*64)
+        self.worker=b"""def remote_result(verb,packet,source,discovery,expected):
+    assert packet['linux_host']=='fixture'
+    if verb=='inspect-runtime':
+        return {'result':dict(status='predecessor_verified',family='ipv6',idle=False)}
+    if verb=='status':
+        return {'result':dict(status='prepared',family='ipv6',expected='a'*32)}
+    return {'error':'family_test_rejection'}
+"""
+        self.packet=dict(linux_host='fixture',linux_user='owner',worker_sha=family_linux.digest(self.worker))
+        self.program=use(patch.object(families,'program',return_value=(self.worker,self.packet)))
+        self.route=use(patch.object(patrol_transport,'ssh_argv',return_value=[sys.executable,'-I','-B','-c']))
+        use(patch.object(families,'latest'))
+        self.one_shot=use(patch.object(family_linux,'family_stage',return_value=dict(status='prepared')))
+        self.prefix=use(patch.object(rotation,'IDENTITY',
+            "import json,os\nprint(json.dumps(['fixture','owner','f'*64,False]))\n"))
+        self.command=use(patch.object(rotation,'command',side_effect=lambda code:code))
+
+    def open(self,inspection=True):
+        return families.management_channel(self.candidate,self.entry,inspect_only=inspection)
+
+    def test_same_process_and_one_source_for_two_reads(self):
+        with self.open() as send:
+            result=families.inspect_window(self.candidate,send)
+            self.assertEqual(result['proposal'],'prepared')
+            self.assertFalse(result['idle'])
+            with self.assertRaisesRegex(families.FamilyManagementError,'MANAGEMENT_CHANGED'):
+                send(*self.candidate,'prepare')
+        self.assertEqual(self.command.call_count,1)
+        self.assertIn("permitted=('inspect-runtime', 'status')",self.command.call_args.args[0])
+        self.one_shot.assert_not_called()
+
+    def test_remote_rejects_local_verb_in_readonly_mode(self):
+        import zlib
+        blob=zlib.compress(self.worker)
+        data=(family_linux.dump([len(blob),self.packet])+blob+
+              family_linux.dump([1,'apply',{},'0'*32]))
+        proc=subprocess.run([sys.executable,'-IB','-c',"permitted=('status',)\n"+families.FRAME],
+                            input=data,capture_output=True,timeout=4)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertEqual(proc.stdout,b'ready\n')
+
+    def test_server_rejects_tampered_code_before_loading(self):
+        import zlib
+        blob=zlib.compress(self.worker+b'\nprint("loaded")')
+        data=family_linux.dump([len(blob),self.packet])+blob
+        proc=subprocess.run([sys.executable,'-IB','-c',"permitted=('status',)\n"+families.FRAME],
+                            input=data,capture_output=True,timeout=4)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertEqual(proc.stdout,b'')
+
+    def test_wrong_volume_prevents_delivery(self):
+        self.entry.login.return_value=('fixture','owner','e'*64)
+        with self.assertRaisesRegex(families.FamilyManagementError,'MANAGEMENT_IDENTITY'):
+            with self.open():
+                self.fail('login drift')
+
+    def test_code_and_path_changes_stop_new_requests(self):
+        with self.open() as send:
+            self.program.return_value=(b'changed',self.packet)
+            with self.assertRaisesRegex(families.FamilyManagementError,'MANAGEMENT_CHANGED'):
+                send(*self.candidate,'status')
+            self.program.return_value=(self.worker,self.packet)
+            self.route.return_value=['changed']
+            with self.assertRaisesRegex(families.FamilyManagementError,'MANAGEMENT_CHANGED'):
+                send(*self.candidate,'status')
+
+    def test_ambiguous_reply_poisoned_stream_only_allows_one_independent_status(self):
+        with self.open(False) as send:
+            with patch.object(families,'exchange',return_value=b'[8,{}]') as exchange:
+                with self.assertRaisesRegex(family_linux.FamilyError,'delivery_unconfirmed'):
+                    send(*self.candidate,'confirm',expected='b'*32)
+                self.assertEqual(send(*self.candidate,'status')['status'],'prepared')
+                for verb in ('status','rollback','confirm'):
+                    with self.assertRaisesRegex(families.FamilyManagementError,'MANAGEMENT_CHANGED'):
+                        send(*self.candidate,verb)
+                self.assertEqual(exchange.call_count,1)
+        self.one_shot.assert_called_once_with(*self.candidate,'status')
+
+    def test_local_adoption_still_required_and_deterministic_failure_allows_read(self):
+        with self.open(False) as send:
+            with patch.object(family_linux,'maintenance_matches',return_value=False):
+                with self.assertRaisesRegex(families.FamilyManagementError,'MAINTENANCE_UNVERIFIED'):
+                    send(*self.candidate,'apply',expected='0'*32)
+            with self.assertRaisesRegex(family_linux.FamilyError,'family_test_rejection'):
+                send(*self.candidate,'verify')
+            self.assertEqual(send(*self.candidate,'status')['status'],'prepared')
+        self.one_shot.assert_not_called()
+
+
 class FamilyManagementTests(unittest.TestCase):
     def setUp(self):
         self.candidate = (Path('/fixture'), dict(vps_registry_sha256='a'*64, manifest_sha256='b'*64))
@@ -284,18 +383,67 @@ class FamilyManagementTests(unittest.TestCase):
 
     def test_confirm_ack_lost_is_never_rolled_back(self):
         self.stage.side_effect = [dict(status='prepared',expected=self.token),
-            dict(status='switched'),dict(status='verified',family='ipv6'),OSError('lost reply')]
+            dict(status='switched',expected=self.token),dict(status='verified',family='ipv6'),OSError('lost reply')]
         with self.assertRaisesRegex(families.FamilyManagementError,'CONFIRM_ACK_UNKNOWN'):
             families.run('apply',self.candidate,self.entry,self.stage)
         self.assertNotIn('rollback',[call.args[2] for call in self.stage.call_args_list])
 
     def test_lost_confirm_reply_can_be_reconciled_only_by_same_live_receipt(self):
         self.stage.side_effect = [dict(status='prepared',expected=self.token),
-            dict(status='switched'),dict(status='verified',family='ipv6'),OSError('lost reply'),
+            dict(status='switched',expected=self.token),dict(status='verified',family='ipv6'),OSError('lost reply'),
             dict(status='confirmed',expected=self.token,family='ipv6')]
         result = families.run('apply',self.candidate,self.entry,self.stage)
         self.assertEqual((result['status'], result['expected']),('confirmed',self.token))
         self.assertNotIn('rollback',[call.args[2] for call in self.stage.call_args_list])
+
+    def test_wrong_direct_switch_receipt_never_reaches_confirm(self):
+        wrong = dict(status='switched',expected='c'*32)
+        self.stage.side_effect = [dict(status='prepared',expected=self.token),wrong,wrong]
+        with self.assertRaisesRegex(families.FamilyManagementError,'RECEIPT_CHANGED'):
+            families.run('apply',self.candidate,self.entry,self.stage)
+        self.assertEqual([c.args[2] for c in self.stage.call_args_list],['prepare','apply','status'])
+
+    def test_wrong_confirm_reply_requires_original_receipt(self):
+        wrong = dict(status='confirmed',expected='c'*32,family='ipv6')
+        self.stage.side_effect = [dict(status='prepared',expected=self.token),
+            dict(status='switched',expected=self.token),dict(status='verified',family='ipv6'),wrong,wrong]
+        with self.assertRaisesRegex(families.FamilyManagementError,'CONFIRM_ACK_UNKNOWN'):
+            families.run('apply',self.candidate,self.entry,self.stage)
+        self.assertEqual([c.args[2] for c in self.stage.call_args_list],
+                         ['prepare','apply','verify','confirm','status'])
+
+    def test_guard_counts_clock_jumps_and_stops_before_late_confirm(self):
+        for drift in ('monotonic','time'):
+            with self.subTest(drift=drift),patch.object(families.time,drift,return_value=0) as timer:
+                self.stage.reset_mock()
+                self.entry.doctor.side_effect=lambda: setattr(timer,'return_value',223)
+                self.stage.side_effect = [dict(status='prepared',expected=self.token),
+                    dict(status='switched',expected=self.token),dict(status='verified',family='ipv6'),
+                    dict(status='rolled_back',expected=self.token,family='ipv4')]
+                with self.assertRaisesRegex(families.FamilyManagementError,'GUARD_MARGIN'):
+                    families.run('apply',self.candidate,self.entry,self.stage)
+                self.assertEqual([c.args[2] for c in self.stage.call_args_list],
+                                 ['prepare','apply','verify','status'])
+
+    def test_wait_status_rejects_late_response(self):
+        self.stage.return_value=dict(status='switched',expected=self.token)
+        with patch.object(families.time,'monotonic',side_effect=[0,0,101]):
+            with self.assertRaisesRegex(families.FamilyManagementError,'STATUS_TIMEOUT'):
+                families.wait_status(self.stage,self.candidate,self.token,{'pending'},{'switched'})
+
+    def test_lost_revert_response_does_not_restart_busy_predecessor(self):
+        self.stage.side_effect = [family_linux.FamilyError('family_delivery_unconfirmed'),
+                dict(status='prepared',expected=self.token,family='ipv6'),
+                dict(status='predecessor_verified',family='ipv6',idle=False)]
+        result=families.restore(self.stage,self.candidate,self.token)
+        self.assertEqual(result,dict(status='unchanged',expected=self.token,family='ipv6'))
+        self.assertEqual([c.args[2] for c in self.stage.call_args_list],['rollback','status','inspect-runtime'])
+
+    def test_late_prepared_needs_live_proof(self):
+        self.stage.side_effect = [dict(status='rollback_pending',expected=self.token),
+                dict(status='prepared',expected=self.token,family='ipv6'),dict(status='current',family='ipv6')]
+        with self.assertRaisesRegex(families.FamilyManagementError,'ROLLBACK_UNCONFIRMED'):
+            families.restore(self.stage,self.candidate,self.token)
 
     def test_family_optional_on_new_registered_ipv4_only_after_fresh_login(self):
         with tempfile.TemporaryDirectory() as tmp:

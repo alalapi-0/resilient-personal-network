@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Adopt or inspect a home Linux tunnel address family for the current VPS."""
 import argparse
+import contextlib
 from functools import partial
 import json
+import os
 from pathlib import Path
 import re
+import select
+import subprocess
 import sys
+import zlib
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,10 +26,217 @@ def latest(candidate):
         raise FamilyManagementError('FAMILY_REGISTRATION_CHANGED')
 
 
-def wait_status(stage, candidate, receipt, waiting, ready, seconds=100):
+# Run the same pinned worker as family_stage, once in memory per maintenance
+# window. No listener, control socket, installation or command interpreter
+# survives this SSH session. The packet and allowed verbs cannot be replaced.
+FRAME = """
+import hashlib,json,signal,sys,zlib
+signal.alarm(900)
+sys.stdout.flush()
+stream=sys.stdin.buffer
+length,packet=json.loads(stream.readline(8192))
+if not 0<length<=262144:
+    raise ValueError()
+compressed=stream.read(length)
+unpack=zlib.decompressobj()
+worker=unpack.decompress(compressed,262145)
+if (not unpack.eof or unpack.unused_data or len(worker)>262144
+    or hashlib.sha256(worker).hexdigest()!=packet['worker_sha']):
+    raise ValueError()
+namespace={'__name__':'family_deploy'}
+exec(compile(worker,'<rpn-family>','exec'),namespace)
+print('ready',flush=True)
+for sequence in range(1,65):
+    row=stream.readline(8192)
+    if not row:
+        break
+    index,verb,discovery,expected=json.loads(row)
+    if index!=sequence or verb not in permitted or not row.endswith(b'\\n'):
+        raise ValueError()
+    reply=namespace['remote_result'](verb,packet,worker,discovery,expected)
+    print(json.dumps([sequence,reply]),flush=True)
+"""
+
+
+def program(candidate):
+    from lib import backup_family_linux as family
+    directory,generation=candidate
+    builder=backup_release.generator()
+    manifest,cfg,assets=builder.doctor.load(directory/backup_release.MANIFEST,generation['manifest_sha256'])
+    worker=builder.linux_family_worker(Path(family.__file__).read_bytes(),assets['runtime'])
+    packet=dict(registry_sha=generation['vps_registry_sha256'],generation=generation['manifest_sha256'],
+                ipv4=cfg['endpoint'],ssh_port=cfg['ssh_port'],runtime_sha=family.digest(assets['runtime']),
+                vps_pin_sha=family.digest(assets['vps_known_hosts']),worker_sha=family.digest(worker),
+                linux_host=manifest['identity']['linux_host'],linux_user=manifest['identity']['linux_user'])
+    return worker,packet
+
+
+def exchange(proc, data, limit, timeout):
+    """One request and one line. Include stalled writes in the same timeout."""
+    deadline=time.monotonic()+timeout
+    answer=bytearray()
+    payload=memoryview(data)
+    while True:
+        left=deadline-time.monotonic()
+        if left<=0:
+            raise TimeoutError()
+        read,write,_=select.select([proc.stdout],[proc.stdin] if payload else [],[],left)
+        if read:
+            block=os.read(proc.stdout.fileno(),limit+1)
+            if not block or payload or len(answer)+len(block)>limit:
+                raise ValueError()
+            answer.extend(block)
+            if b'\n' in answer:
+                if answer.count(b'\n')!=1 or not answer.endswith(b'\n'):
+                    raise ValueError()
+                return bytes(answer[:-1])
+        if write:
+            try:
+                sent=os.write(proc.stdin.fileno(),payload[:4096])
+            except BlockingIOError:
+                continue
+            if not sent:
+                raise BrokenPipeError()
+            payload=payload[sent:]
+
+
+def close_channel(proc):
+    proc.stdin.close()
+    try:
+        try:
+            code=proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=8)
+            raise FamilyManagementError('FAMILY_MANAGEMENT_CLEANUP') from None
+        if code:
+            raise FamilyManagementError('FAMILY_MANAGEMENT_CLOSED')
+    finally:
+        proc.stdout.close()
+
+
+@contextlib.contextmanager
+def management_channel(candidate,entry,*,inspect_only):
+    """A single non-persistent, independently authenticated management login."""
+    from lib import backup_family_linux as family, backup_family_source, patrol_transport
+    from rotate_backup_ssh import IDENTITY, command
+    latest(candidate)
+    worker,packet=program(candidate)
+    compressed=zlib.compress(worker)
+    allowed=('inspect-runtime','status') if inspect_only else family.ACTIONS
+    route=patrol_transport.ssh_argv()
+    args=[*route,command(IDENTITY+'\npermitted='+repr(allowed)+'\n'+FRAME)]
+    proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        os.set_blocking(proc.stdin.fileno(),False)
+        host,user,volume,loop=json.loads(exchange(proc,b'',512,45))
+        peer=host,user,volume
+        if (loop is not False or (host,user)!=(packet['linux_host'],packet['linux_user'])
+                or not re.fullmatch('[a-f0-9]{64}',volume) or entry.login('daily')!=peer):
+            raise FamilyManagementError('FAMILY_MANAGEMENT_IDENTITY')
+        latest(candidate)
+        if exchange(proc,family.dump([len(compressed),packet])+compressed,32,90)!=b'ready':
+            raise FamilyManagementError('FAMILY_MANAGEMENT_LOAD')
+        sequence=0
+        usable=True
+        reconciled=False
+
+        def send(folder,generation,action,*,expected=None):
+            nonlocal sequence,usable,reconciled
+            latest(candidate)
+            if ((folder,generation)!=candidate or action not in allowed or sequence>=64
+                    or patrol_transport.ssh_argv()!=route
+                    or program(candidate)!=(worker,packet)):
+                raise FamilyManagementError('FAMILY_MANAGEMENT_CHANGED')
+            if not usable or proc.poll() is not None:
+                # An earlier write might have landed. Never send on this
+                # stream again. Only reconcile the exact transaction once.
+                usable=False
+                if inspect_only or action!='status' or expected is not None or reconciled:
+                    raise FamilyManagementError('FAMILY_MANAGEMENT_CHANGED')
+                reconciled=True
+                result=family.family_stage(*candidate,'status')
+                latest(candidate)
+                return result
+            if action=='apply' and not family.maintenance_matches():
+                raise FamilyManagementError('FAMILY_MAC_MAINTENANCE_UNVERIFIED')
+            discovery=backup_family_source.discover(*candidate) if action=='prepare' else {}
+            latest(candidate)
+            sequence+=1
+            usable=False
+            try:
+                payload=family.dump([sequence,action,discovery,expected])
+                index,data=json.loads(exchange(proc,payload,2048,65))
+                if type(index) is not int or index!=sequence or not isinstance(data,dict):
+                    raise ValueError()
+                if set(data)=={'error'}:
+                    code=data['error']
+                    if not isinstance(code,str) or not re.fullmatch('family_[a-z0-9_]{1,60}',code):
+                        raise ValueError()
+                    usable=True
+                    raise family.FamilyError(code)
+                result=data['result']
+                if (set(data)!={'result'} or not isinstance(result,dict) or
+                        set(result)-{'status','family','expected','idle','guard_armed','deadline'} or
+                        ('guard_armed' in result and result['guard_armed'] is not True) or
+                        ('deadline' in result and type(result['deadline']) is not int) or
+                        ('idle' in result and type(result['idle']) is not bool)):
+                    raise ValueError()
+                public_result(result)
+            except (ValueError,KeyError,TypeError,OSError):
+                raise family.FamilyError('family_delivery_unconfirmed') from None
+            latest(candidate)
+            usable=True
+            return result
+
+        yield send
+    finally:
+        if sys.exc_info()[0] is None:
+            close_channel(proc)
+        else:
+            with contextlib.suppress(OSError,subprocess.SubprocessError,FamilyManagementError):
+                close_channel(proc)
+
+
+def inspect_window(candidate, stage):
+    """Exercise only the existing proposal and active process. Never call prepare."""
+    started=time.monotonic()
+    live=public_result(stage(*candidate,'inspect-runtime'))
+    elapsed=time.monotonic()-started
+    if live.get('status')=='current':
+        return live
+    if live.get('status')!='predecessor_verified':
+        raise FamilyManagementError('FAMILY_UNVERIFIED_RUNTIME')
+    before=time.monotonic()
+    proposal=public_result(stage(*candidate,'status'))
+    second=time.monotonic()-before
+    if (proposal.get('status')!='prepared' or not proposal.get('expected')
+            or proposal.get('family')!=live.get('family') or live.get('family') not in ('ipv4','ipv6')):
+        raise FamilyManagementError('FAMILY_PROPOSAL_UNCONFIRMED')
+    return dict(live,proposal='prepared',inspect_ms=round(elapsed*1000),status_ms=round(second*1000))
+
+
+class GuardWindow:
+    """Dispatch to Linux starts the clock. Never extend it for late replies or sleep."""
+    def __init__(self):
+        self.start=time.monotonic()
+        self.wall=time.time()
+
+    def reserve(self, seconds):
+        # The guard is set on Linux for 300 s. Allow for integer rounding,
+        # Linux's 5 s confirmation cutoff and transport overhead.
+        elapsed=max(time.monotonic()-self.start,time.time()-self.wall)
+        if elapsed+seconds>=285:
+            raise FamilyManagementError('FAMILY_GUARD_MARGIN')
+
+
+def wait_status(stage, candidate, receipt, waiting, ready, seconds=100, *, window=None):
     from lib.backup_family_linux import FamilyError
     limit = time.monotonic() + seconds
     while time.monotonic() < limit:
+        if window:
+            window.reserve(65)
         try:
             result = stage(*candidate, 'status')
         except FamilyError as exc:
@@ -33,11 +245,13 @@ def wait_status(stage, candidate, receipt, waiting, ready, seconds=100):
         else:
             if result.get('expected') != receipt:
                 raise FamilyManagementError('FAMILY_RECEIPT_CHANGED')
+            if time.monotonic()>=limit:
+                raise FamilyManagementError('FAMILY_STATUS_TIMEOUT')
             if result['status'] in ready:
                 return result
             if result['status'] not in waiting:
                 raise FamilyManagementError('FAMILY_TRANSACTION_STOPPED')
-        time.sleep(2)
+        time.sleep(max(0,min(2,limit-time.monotonic())))
     raise FamilyManagementError('FAMILY_STATUS_TIMEOUT')
 
 
@@ -48,10 +262,21 @@ def restore(stage, candidate, receipt):
     except FamilyError as exc:
         if str(exc) != 'family_delivery_unconfirmed':
             raise
-        result = {'status': 'rollback_pending'}
+        result = {'status': 'rollback_pending','expected':receipt}
+    if (result.get('expected',receipt)!=receipt or
+            result['status']=='rollback_pending' and result.get('expected')!=receipt):
+        raise FamilyManagementError('FAMILY_RECEIPT_CHANGED')
     if result['status'] == 'rollback_pending':
         result = wait_status(stage, candidate, receipt, {'rollback_pending', 'switching','switched','pending'},
-                             {'rolled_back'})
+                             {'rolled_back','prepared'})
+        if result['status']=='prepared':
+            # A late connection prevented the switch. Prove the predecessor
+            # is still serving before classifying an ambiguous rollback.
+            live=stage(*candidate,'inspect-runtime')
+            if (live.get('status')!='predecessor_verified' or live.get('family') not in ('ipv4','ipv6')
+                    or result.get('family')!=live['family']):
+                raise FamilyManagementError('FAMILY_ROLLBACK_UNCONFIRMED')
+            return dict(status='unchanged',expected=receipt,family=live['family'])
     if result['status'] == 'unchanged':
         # A prepared upgrade leaves the previous release running. Its live
         # socket may still use IPv6, even if an earlier worker reported IPv4.
@@ -78,9 +303,13 @@ def run(action, candidate, entry, stage, expected=None, *, via_current_backup=Fa
         return stage(*candidate, action)
     baseline = entry.login('daily' if via_current_backup else 'management')
 
-    def login():
+    def login(window=None):
+        if window:
+            window.reserve(45)
         if entry.login('daily') != baseline:
             raise FamilyManagementError('FAMILY_DAILY_IDENTITY')
+        if window:
+            window.reserve(90)
         entry.doctor()
         latest(candidate)
 
@@ -118,6 +347,9 @@ def run(action, candidate, entry, stage, expected=None, *, via_current_backup=Fa
     if expected is not None and token != expected:
         raise FamilyManagementError('FAMILY_PLAN_CHANGED')
     latest(candidate)
+    # Only a fresh dispatch has a known local lower bound for the Linux
+    # guard start. A resumed transaction never obtains another 300 s.
+    window = GuardWindow() if plan['status']=='prepared' else None
     # On a lost reply the Linux deadline protects the previous working entry;
     # only this generation and exact receipt may be confirmed or reversed.
     try:
@@ -128,18 +360,26 @@ def run(action, candidate, entry, stage, expected=None, *, via_current_backup=Fa
             except FamilyError as exc:
                 if str(exc) != 'family_delivery_unconfirmed':
                     raise
-                switched = {'status': 'pending'}
+                switched = {'status': 'pending','expected':token}
         else:
             switched = plan
+        if switched.get('expected')!=token:
+            raise FamilyManagementError('FAMILY_RECEIPT_CHANGED')
         if switched['status'] in ('pending', 'switching'):
             switched = wait_status(stage, candidate, token, {'pending', 'switching', 'arming'},
-                                   {'switched', 'confirmed'})
+                                   {'switched', 'confirmed'},window=window)
         if switched['status'] not in ('switched', 'confirmed', 'current'):
             raise FamilyManagementError('FAMILY_SWITCH_UNCONFIRMED')
+        if switched['status'] in ('confirmed','current'):
+            window=None
+        if window:
+            window.reserve(65)
         verified = stage(*candidate, 'verify')
         if verified.get('family') != 'ipv6' or verified['status'] != 'verified':
             raise FamilyManagementError('FAMILY_IPV6_UNCONFIRMED')
-        login()
+        login(window)
+        if window:
+            window.reserve(65)
     except (Exception, KeyboardInterrupt):
         try:
             # A confirmed receipt could belong to a preceding, completed run.
@@ -156,7 +396,8 @@ def run(action, candidate, entry, stage, expected=None, *, via_current_backup=Fa
     # check on the next run. An uncertain commit cannot authorize rollback.
     try:
         confirmed = stage(*candidate, 'confirm', expected=token)
-        if confirmed['status'] != 'confirmed':
+        if (confirmed['status']!='confirmed' or confirmed.get('expected')!=token
+                or confirmed.get('family')!='ipv6'):
             raise FamilyManagementError('FAMILY_CONFIRM_ACK_UNKNOWN')
     except (Exception, KeyboardInterrupt):
         try:
@@ -217,7 +458,6 @@ def upgrade_tunnel(candidate,entry,stage):
     from lib import backup_mac_adoption as mac, backup_linux_adoption as linux
     from lib.backup_family_linux import maintenance_matches
     import install_rotation_maintenance as install
-    import contextlib
     import io
 
     latest(candidate)
@@ -281,7 +521,7 @@ def public_result(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('status', 'inspect-runtime', 'stage-tunnel', 'upgrade-tunnel', 'prepare', 'apply', 'verify', 'rollback'))
+    parser.add_argument('action', choices=('status', 'inspect-runtime', 'inspect-window', 'stage-tunnel', 'upgrade-tunnel', 'prepare', 'apply', 'verify', 'rollback'))
     parser.add_argument('--expected-sha256')
     parser.add_argument('--receipt')
     parser.add_argument('--via-current-backup', action='store_true',
@@ -294,7 +534,7 @@ def main():
         root.mkdir(mode=0o700, exist_ok=True)
         with registry.locked(root):
             candidate = backup_release.current_candidate()
-            if args.expected_sha256 is not None or args.action not in ('inspect-runtime','stage-tunnel','upgrade-tunnel'):
+            if args.expected_sha256 is not None or args.action not in ('inspect-runtime','inspect-window','stage-tunnel','upgrade-tunnel'):
                 if candidate[1]['vps_registry_sha256'] != args.expected_sha256:
                     raise FamilyManagementError('FAMILY_REGISTRATION_CHANGED')
             if args.receipt and not re.fullmatch('[0-9a-f]{32}', args.receipt):
@@ -303,10 +543,15 @@ def main():
                 if args.via_current_backup or args.receipt:
                     raise FamilyManagementError('FAMILY_ACTION')
                 result=public_result(stage_tunnel(candidate,Entry(candidate),family_stage))
-            elif args.action=='upgrade-tunnel':
+            elif args.action in ('upgrade-tunnel','inspect-window'):
                 if args.via_current_backup or args.receipt:
                     raise FamilyManagementError('FAMILY_INDEPENDENT_LINK_REQUIRED')
-                result=public_result(upgrade_tunnel(candidate,Entry(candidate),family_stage))
+                entry=Entry(candidate)
+                with management_channel(candidate,entry,inspect_only=args.action=='inspect-window') as send:
+                    if args.action=='inspect-window':
+                        result=inspect_window(candidate,send)
+                    else:
+                        result=public_result(upgrade_tunnel(candidate,entry,send))
             else:
                 result = public_result(run(args.action, candidate, Entry(candidate), family_stage,
                                            args.receipt, via_current_backup=args.via_current_backup))
