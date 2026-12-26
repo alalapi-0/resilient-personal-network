@@ -20,6 +20,27 @@ PRODUCTION_PIN = adopt.PinnedDirectory
 
 
 class AdoptionTests(unittest.TestCase):
+    def test_server_keepalive_is_limited_to_the_restricted_forward_account(self):
+        payload = dict(schema=1,sshd_config=str(self.root/'sshd_config'),account_home=str(self.root/'home'),
+                       username='fixture_relay',service='ssh.service',listen_port=32000,
+                       verification_timeout=60,public_key='fixture',expected_sha256=adopt.digest(self.original))
+        old = adopt.adoption_spec(payload,legacy=True)
+        new = adopt.adoption_spec(payload)
+        added = b'    ClientAliveInterval 30\n    ClientAliveCountMax 3\n'
+        self.assertEqual(new,old.replace(b'Match all\n',added+b'Match all\n'))
+        self.assertTrue(new.startswith(b'\n# BEGIN lab-ssh-backup adopted v2\nMatch User fixture_relay\n'))
+        self.assertEqual(new.count(added),1)
+        self.assertIn(b'    MaxSessions 0\n'+added+b'Match all\n',new)
+        for section,limits in ((old,{}),(new,{'clientaliveinterval':'30','clientalivecountmax':'3'})):
+            raw = self.original+b'\n'+section
+            for expected in (adopt.digest(self.original),adopt.digest(raw)):
+                self.assertEqual(adopt.account_policy(dict(payload,expected_sha256=expected),raw),limits)
+        for bad in (new.replace(b'Interval 30',b'Interval 0'),new.replace(b'CountMax 3',b'CountMax 7'),
+                    new.replace(b'    ClientAliveCountMax 3\n',b''),new.replace(b'MaxSessions 0',b'MaxSessions 1'),
+                    new.replace(b'fixture_relay',b'other_user'),new+b'\n',added+old):
+            with self.assertRaisesRegex(ValueError,'foreign account'):
+                adopt.account_policy(payload,self.original+b'\n'+bad)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='rpn-safety-test-',
             dir=os.environ.get('RPN_TEST_TMPDIR', str(Path.home())))

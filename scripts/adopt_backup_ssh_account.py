@@ -18,7 +18,10 @@ import sys
 import tempfile
 import uuid
 
-def adoption_spec(payload):
+CLIENT_ALIVE = {'clientaliveinterval':'30', 'clientalivecountmax':'3'}
+
+
+def adoption_spec(payload, *, legacy=False):
     required = {'schema', 'sshd_config', 'account_home', 'username', 'service',
                 'listen_port', 'expected_sha256', 'verification_timeout', 'public_key'}
     if set(payload) != required or type(payload['schema']) is not int or payload['schema'] != 1:
@@ -37,6 +40,8 @@ def adoption_spec(payload):
     if not re.fullmatch(r'[0-9a-f]{64}', payload['expected_sha256']):
         raise ValueError('invalid preimage')
     user, port = payload['username'], payload['listen_port']
+    alive = '' if legacy else ('    ClientAliveInterval 30\n'
+                               '    ClientAliveCountMax 3\n')
     suffix = ('\n# BEGIN lab-ssh-backup adopted v2\n'
               f'Match User {user}\n'
               '    AuthenticationMethods publickey\n'
@@ -53,8 +58,19 @@ def adoption_spec(payload):
               '    PermitOpen none\n'
               '    GatewayPorts no\n'
               '    MaxSessions 0\n'
+              f'{alive}'
               'Match all\n# END lab-ssh-backup adopted v2\n')
     return suffix.encode()
+
+
+def account_policy(payload, raw):
+    """Accept the two complete restricted blocks only. Never rewrite an existing account in audit."""
+    for legacy in (False, True):
+        suffix = b'\n' + adoption_spec(payload, legacy=legacy)
+        if raw.endswith(suffix) and payload['expected_sha256'] in (
+                digest(raw), digest(raw[:-len(suffix)])):
+            return {} if legacy else CLIENT_ALIVE
+    raise ValueError('foreign account')
 
 
 def digest(data):
@@ -676,6 +692,7 @@ def main():
                 'allowagentforwarding': 'no', 'x11forwarding': 'no', 'permittty': 'no',
                 'permittunnel': 'no', 'permitlisten': '127.0.0.1:' + str(payload['listen_port']), 'permitopen': 'none',
                 'gatewayports': 'no', 'maxsessions': '0', 'authenticationmethods': 'publickey'}
+    expected.update(CLIENT_ALIVE)
     if any(values.get(key) != value for key, value in expected.items()):
         raise RuntimeError('new account policy mismatch')
     auth = ('restrict,port-forwarding,permitlisten="127.0.0.1:' + str(payload['listen_port']) + '" ' + public.strip() + '\n').encode()

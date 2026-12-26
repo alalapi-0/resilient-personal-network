@@ -46,7 +46,7 @@ def capture(args, data=None, timeout=45):
 def audit():
     """Runs on the registered VPS alongside the existing worker's validation functions."""
     payload = json.load(sys.stdin)
-    suffix = adoption_spec(payload)
+    adoption_spec(payload)
     config = Path(payload['sshd_config'])
     home = Path(payload['account_home'])
     user = payload['username']
@@ -98,9 +98,9 @@ def audit():
             raise ValueError('ownership')
     if (account.pw_uid == 0 or account.pw_gid != grp.getgrnam(user).gr_gid or
             account.pw_dir != str(home) or account.pw_shell != '/usr/sbin/nologin' or
-            authorized.read_text() != expected or not raw.endswith(b'\n' + suffix) or
-            payload['expected_sha256'] not in (digest(raw), digest(raw[:-1-len(suffix)]))):
+            authorized.read_text() != expected):
         raise ValueError('foreign account')
+    keepalive = account_policy(payload, raw)
     addr, _, local, sshport = os.environ['SSH_CONNECTION'].split()
     context = f'user={user},host={addr},addr={addr},laddr={local},lport={sshport}'
     effective = dict(line.split(' ', 1) for line in run(
@@ -109,6 +109,7 @@ def audit():
                         allowagentforwarding='no', x11forwarding='no', permittty='no',
                         permittunnel='no', permitlisten='127.0.0.1:' + port, permitopen='none',
                         gatewayports='no', maxsessions='0', authenticationmethods='publickey')
+    restrictions.update(keepalive)
     if any(effective.get(k) != v for k, v in restrictions.items()):
         raise ValueError('effective policy')
     if any(line.split()[3] != '127.0.0.1:' + port for line in listeners):
