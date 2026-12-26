@@ -6,6 +6,7 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 
 - VPS 在新连接上对隧道专用账号执行 30 秒保活、连续无应答上限 3。双栈维护候选只在已移交套接字、连接达到时长门槛、SSH 以 255 报超时或断线且原分类已经准许重启时，额外等待一次 120 秒。明确远端关闭不加等待。原用户服务负责实际重启，原次数上限和所有拒绝规则保留。看到 `LAB_SSH_BACKUP_RELEASE_WAIT_V1` 时不要手工抢启。实际可用性用新 SSH 登录核对。
 - 隔离验证在 Linux 本仓目录运行 `RPN_TEST_SSH_RELEASE=1 python3 -B -m unittest discover -s tests -p test_backup_release_window_linux.py`。同层需有配套的 remote-project-review 源码和测试。临时用户服务使用管道和测试密钥，等待与重启约 140 秒，无实际网络监听，不纳入默认回归。
+- 需要验证同端口恢复时，单独运行 `RPN_TEST_SSH_REBIND=1 python3 -B -m unittest discover -s tests -p test_backup_release_window_linux.py`。同层需有 remote-project-review 的 `tests/test_ssh_reverse_port_linux.py` 及其依赖，Linux 有 OpenSSH、OpenBSD nc 和用户服务管理器。使用一次性身份，临时监听仅限 IPv4 回环的一个动态端口，转到私有测试套接字。测试向候选程序提供已认证的测试客户端和模拟的套接字交接标记。真实超时后程序等待 120 秒，临时服务按退出 75 自动重启一次，再次认证并在同端口双向交换随机数据。约 3 分钟，默认跳过。该项不覆盖实际网络、凭据交接或生产服务采用。
 - `python3 -B scripts/manage_backup_family.py inspect-runtime` 只核对中央登记、现役 Linux 程序及物理连接、当时是否空闲和 Mac 自动换机包是否兼容。保留已确认的旧版时返回 `predecessor_verified`。不创建 Linux 候选、不切换服务。请使用独立管理链路，主路自查会占用一条连接。
 - `python3 -B scripts/manage_backup_family.py stage-tunnel` 仅在获准准备同代升级时使用。经已采用的 VPS 双跳专用配置核对原程序和候选。该配置在程序内部以 `-F` 指定，独立管理别名仍按 Mac 日常配置解析。已有同代申请只查原件。缺少时最多提交一次准备，失去回执只查同代结果。返回 `prepared` 表示候选已核、原版继续服务。未能确认时保留现场。不会修改服务配置、启动切换、预定重启或自动接管。正式切换另需相应授权并由程序核对空闲。
 - 准备后可用 `python3 -B scripts/manage_backup_family.py inspect-window`。它用独立管理会话和一次日常登录核对同一主机、用户、系统卷。临时进程只接收现役核对和原申请查询。两段耗时以毫秒计，不含首次登录和传送。空闲读数只代表取样时刻。会话结束即退出，不创建长期服务。
