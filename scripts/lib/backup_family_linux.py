@@ -91,7 +91,7 @@ def mkdir(path):
     check(safe(path).is_dir(), 'family_unsafe_directory')
 
 
-def atomic(path, raw):
+def atomic(path, raw, *, before_replace=None):
     mkdir(path.parent)
     safe(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
@@ -104,6 +104,8 @@ def atomic(path, raw):
             temp.unlink()
             raise
     try:
+        if before_replace is not None:
+            before_replace()
         os.replace(temp, path)
         fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -333,7 +335,8 @@ def paths(home):
 
 
 def properties():
-    names = ['MainPID','ActiveState','ExecStart','DropInPaths','FragmentPath','NeedDaemonReload']
+    names = ['MainPID','InvocationID','ActiveState','SubState','Result','ExecMainCode','ExecMainStatus',
+             'ExecMainPID','Job','ExecStart','DropInPaths','FragmentPath','NeedDaemonReload']
     p = ctl('show', UNIT, '-p', ','.join(names))
     return dict(line.split('=',1) for line in p.stdout.decode().splitlines() if '=' in line)
 
@@ -401,7 +404,8 @@ def background_material(home, props, drop):
 
 def guard_data(worker, token, deadline):
     at=datetime.fromtimestamp(deadline,timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
-    command='/usr/bin/python3 -I -B '+str(worker)+' guarded-rollback --expected '+token
+    command=('/usr/bin/python3 -I -B '+str(worker)+' guarded-rollback --expected '+token+
+             ' --guard-deadline '+str(deadline))
     check(re.fullmatch(r'[-\w./ ]+',command,re.ASCII),'family_unsupported_path')
     return {GUARD+'.service':('[Unit]\nDescription=Restore RPN SSH tunnel before family acceptance\n[Service]\n'
                               'Type=oneshot\nExecStart='+command+'\n').encode(),
@@ -445,7 +449,8 @@ def arm_guard(home, plan, receipt):
     check(all(read(units/name)==raw for name,raw in files.items())
           and 'LoadState=loaded' in loaded.splitlines()
           and 'FragmentPath='+str(units/(GUARD+'.service')) in loaded.splitlines()
-          and str(plan['worker'])+' guarded-rollback --expected '+plan['expected'] in loaded,
+          and (str(plan['worker'])+' guarded-rollback --expected '+plan['expected']+
+               ' --guard-deadline '+str(plan['deadline'])) in loaded,
           'family_guard_service_unverified')
     check(link.is_symlink() and link.resolve()==units/(GUARD+'.timer') and got not in (b'',b'n/a'),
           'family_guard_not_armed')
@@ -484,11 +489,55 @@ def tunnel_idle(pid):
     return (len(owned)==1 and owned[0][0]=='ESTAB' and children.read_text().split()==before)
 
 
-def upgrade_idle(home,plan):
+def tunnel_instance(home):
+    """Keep this identity on Linux. An unchanged command line can belong to a new service."""
+    args,pid,props=running(home)
+    invocation=props.get('InvocationID','')
+    children=Path('/proc/%d/task/%d/children'%(pid,pid)).read_text().split()
+    check(props.get('ActiveState')=='active' and re.fullmatch('[0-9a-f]{32}',invocation)
+          and invocation!='0'*32 and len(children)==1 and re.fullmatch('[1-9][0-9]*',children[0])
+          and int(children[0])>1
+          and os.readlink('/proc/'+children[0]+'/exe')=='/usr/bin/ssh','family_instance_unconfirmed')
+    return args,pid,invocation,children[0]
+
+
+def upgrade_idle(home,plan,expected):
+    instance=tunnel_instance(home)
+    check(instance[0]==plan['source_args'] and digest(dump(instance))==expected,
+          'family_instance_changed')
+    check(tunnel_idle(instance[1]),'family_live_sessions')
+    check(tunnel_instance(home)==instance,'family_instance_changed')
+
+
+def check_replacement(home,plan,drop):
+    # Run after the temporary file is synced, immediately before the rename.
     if 'source_args' in plan:
-        args,pid,_=running(home)
-        check(args==plan['source_args'] and tunnel_idle(pid) and running(home)[:2]==(args,pid),
-              'family_live_sessions')
+        upgrade_idle(home,plan,plan.get('source_instance'))
+        check(before_bytes(drop)==plan['source'].encode(),'family_preimage_drift')
+
+
+def failed_before_switch(home,plan,receipt,prior):
+    """Return the deployment receipt to the normal reporter, never start a failed unit here."""
+    original=proposal(home,receipt,json.loads(prior),plan['packet'])
+    check(original and all(plan.get(k)==v for k,v in original.items() if k!='state')
+          and plan['state'] in ('arming','pending','switching','rollback_pending'),
+          'family_proposal_drift')
+    def verify():
+        args,pid,p=running(home,allow_inactive=True)
+        inv=p.get('InvocationID','')
+        leader=int(p.get('ExecMainPID') or 0)
+        check(not pid and leader>1 and re.fullmatch('[0-9a-f]{32}',inv) and inv!='0'*32
+              and args==plan['source_args'] and digest(dump((args,leader,inv)))==plan.get('source_service')
+              and p.get('Job','') in ('','0') and p.get('ActiveState')==p.get('SubState')=='failed'
+              and (p.get('Result'),p.get('ExecMainCode'),p.get('ExecMainStatus'))==('exit-code','1','78')
+              and before_bytes(paths(home)[1])==plan['source'].encode()
+              and background_material(home,p,paths(home)[1])==plan['background']
+              and read(receipt)==dump(plan),'family_failed_source_unconfirmed')
+    verify()
+    atomic(receipt,prior,before_replace=verify)
+    cleanup_guard(home,plan)
+    # Restoration of the original files does not establish a live tunnel.
+    return dict(status='unchanged',expected=plan['expected'],family='unknown')
 
 
 def rollback(home,plan,receipt):
@@ -504,13 +553,15 @@ def rollback(home,plan,receipt):
     if 'source_args' in plan and present==plan['source'].encode():
         # A late connection can arrive after arming. No switch happened.
         # Return the exact confirmed receipt without bouncing an in-use tunnel.
-        family=verify_source(home,plan)
         prior=read(paths(home)[2]/('confirmed-'+plan['prior']+'.json'))
+        if props.get('ActiveState')=='failed':
+            return failed_before_switch(home,plan,receipt,prior)
+        family=verify_source(home,plan)
         check(proposal(home,receipt,json.loads(prior),plan['packet'])['expected']==plan['expected'],
               'family_proposal_drift')
+        atomic(receipt,prior)
         if 'deadline' in plan:
             cleanup_guard(home,plan)
-        atomic(receipt,prior)
         return dict(status='unchanged',expected=plan['expected'],family=family)
     if present!=before:
         if before is None:
@@ -702,7 +753,20 @@ def repair_owned_guard(home,plan,receipt):
     return receipt_info(plan)
 
 
-def local_job(mode,expected):
+def finish_restored_guard(home,receipt,prior,expected,deadline):
+    """A crash after restoring the exact receipt must leave only cleanup for the timer."""
+    worker=Path(__file__).resolve()
+    packet=dict(prior['packet'],worker_sha=digest(read(worker)))
+    plan=proposal(home,receipt,prior,packet)
+    check(plan and plan['expected']==expected and Path(plan['worker'])==worker
+          and before_bytes(paths(home)[1])==prior['after'].encode()
+          and read(receipt)==read(receipt.with_name('confirmed-'+plan['prior']+'.json')),
+          'family_guard_receipt_drift')
+    cleanup_guard(home,dict(plan,deadline=deadline))
+    return receipt_info(prior)
+
+
+def local_job(mode,expected,guard_deadline=None):
     home=home_for_uid()
     state=paths(home)[2]
     if mode in ('guarded-switch','guarded-rollback'):
@@ -712,6 +776,12 @@ def local_job(mode,expected):
     with locked(state):
         receipt=state/'receipt.json'
         plan=json.loads(read(receipt))
+        if guard_deadline is not None:
+            check(mode=='guarded-rollback' and type(guard_deadline) is int and guard_deadline>0,
+                  'family_guard_receipt_drift')
+            if plan['state']=='confirmed' and plan['expected']!=expected:
+                return finish_restored_guard(home,receipt,plan,expected,guard_deadline)
+            check(plan['deadline']==guard_deadline,'family_guard_receipt_drift')
         check(plan['expected']==expected and Path(plan['worker'])==Path(__file__).resolve(),'family_guard_receipt_drift')
         if mode=='guarded-rollback':
             return repair_owned_guard(home,plan,receipt)
@@ -722,8 +792,7 @@ def local_job(mode,expected):
             ctl('is-active','--quiet',GUARD+'.timer')
             plan['state']='switching'
             atomic(receipt,dump(plan))
-            upgrade_idle(home,plan)
-            atomic(drop,plan['after'].encode())
+            atomic(drop,plan['after'].encode(),before_replace=lambda: check_replacement(home,plan,drop))
             ctl('daemon-reload')
             ctl('restart',UNIT,timeout=25)
             verify_current(home,plan,('ipv6',),wait=16)
@@ -758,7 +827,7 @@ def inspect_runtime(home,packet,receipt):
                 family=selected, idle=tunnel_idle(pid))
 
 
-def control(home,action,packet,worker_source,discovery,expected):
+def control(home,action,packet,worker_source,discovery,expected,*,window_instance=None):
     check(os.getuid()!=0 and packet['linux_user']==pwd.getpwuid(os.getuid()).pw_name
           and socket.gethostname().split('.')[0]==packet['linux_host'] and HEX.fullmatch(packet['registry_sha'])
           and HEX.fullmatch(packet['generation']) and digest(worker_source)==packet['worker_sha'],
@@ -815,11 +884,22 @@ def control(home,action,packet,worker_source,discovery,expected):
             if plan['state'] in ('pending','switching','switched','confirmed'):
                 return visible(home,packet,plan)
             check(plan['state']=='prepared','family_prepare_required')
+            if 'source_args' in plan:
+                # Bind at dispatch, not at preparation. A proposal may be prepared
+                # days earlier and an idle-window check may already have a binding.
+                source=tunnel_instance(home)
+                instance=digest(dump(source))
+                check(window_instance is None or window_instance==instance,'family_instance_changed')
+                plan['source_instance']=instance
+                plan['source_service']=digest(dump(source[:3]))
+            else:
+                check(window_instance is None,'family_instance_changed')
             verify_source(home,plan)
             args=plan['after_args']
             worker=Path(plan['worker'])
             owned_material(home,worker,args[6],args[8])
-            upgrade_idle(home,plan)
+            if 'source_args' in plan:
+                upgrade_idle(home,plan,plan['source_instance'])
             arm_guard(home,plan,receipt)
             system(['/usr/bin/systemd-run','--user','--collect','--unit=rpn-backup-family-switch-'+expected,
                     '--property=Type=exec','--property=RuntimeMaxSec=100s','/usr/bin/python3','-I','-B',
@@ -850,9 +930,10 @@ def control(home,action,packet,worker_source,discovery,expected):
         return {'status':'rollback_pending','expected':expected}
 
 
-def remote_result(action,packet,source,discovery,expected):
+def remote_result(action,packet,source,discovery,expected,*,window_instance=None):
     try:
-        return {'result':control(home_for_uid(),action,packet,source,discovery,expected)}
+        return {'result':control(home_for_uid(),action,packet,source,discovery,expected,
+                                 window_instance=window_instance)}
     except FamilyError as exc:
         return {'error':str(exc)}
     except Exception:
@@ -932,10 +1013,11 @@ if __name__=='__main__':
     parser.add_argument('--config')
     parser.add_argument('--sha256')
     parser.add_argument('--expected')
+    parser.add_argument('--guard-deadline',type=int)
     args=parser.parse_args()
     try:
         if args.mode.startswith('guarded-'):
-            local_job(args.mode,args.expected)
+            local_job(args.mode,args.expected,args.guard_deadline)
             sys.exit(0)
         sys.exit(run_tunnel(args.mode,args.config,args.sha256))
     except (FamilyError,ValueError,TypeError,KeyError,OSError,subprocess.SubprocessError):

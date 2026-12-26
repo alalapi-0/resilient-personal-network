@@ -79,8 +79,6 @@ def wait_for_close(ports, destination, seconds, channel):
 
 def idle_gate(ns, packet, worker, seconds, channel):
     """Keep the original proposal and process identity private to this management login."""
-    import os
-    from pathlib import Path
     import re
 
     home = ns['home_for_uid']()
@@ -92,23 +90,14 @@ def idle_gate(ns, packet, worker, seconds, channel):
                 raise ValueError()
             return reply['result']
 
-        def identity():
-            args,pid,_ = ns['running'](home)
-            current = ns['ctl']('show', ns['UNIT'], '--value', '-p', 'InvocationID').stdout.strip()
-            child, = Path('/proc/%d/task/%d/children' % (pid,pid)).read_text().split()
-            if (not re.fullmatch(rb'[0-9a-f]{32}', current) or current == b'0'*32
-                    or not child.isdigit() or os.readlink('/proc/'+child+'/exe') != '/usr/bin/ssh'):
-                raise ValueError()
-            return args,pid,current,child
-
-        original = identity()
+        original = ns['tunnel_instance'](home)
         live = read('inspect-runtime')
         proposal = read('status')
         if (live.get('status') != 'predecessor_verified' or type(live.get('idle')) is not bool
                 or live.get('family') not in ('ipv4','ipv6') or proposal.get('status') != 'prepared'
                 or proposal.get('family') != live['family']
                 or not re.fullmatch('[a-f0-9]{32}', proposal.get('expected',''))
-                or identity() != original):
+                or ns['tunnel_instance'](home) != original):
             raise ValueError()
         return (original,proposal['expected'],live['family']),live['idle']
 
@@ -118,6 +107,7 @@ def idle_gate(ns, packet, worker, seconds, channel):
         observed, available = snapshot()
         if observed != initial or not available or (verb in ('prepared','apply') and expected != initial[1]):
             raise ValueError()
+        return ns['digest'](ns['dump'](initial[0]))
 
     if not idle:
         (args,_,_,child),_,_ = initial
@@ -157,6 +147,7 @@ namespace={'__name__':'family_deploy'}
 exec(compile(worker,'<rpn-family>','exec'),namespace)
 print('ready',flush=True)
 verify_window=None
+window_instance=None
 if 'wait_seconds' in globals():
     if stream.readline(16)!=b'wait\\n':
         raise ValueError()
@@ -175,8 +166,16 @@ for sequence in range(1,65):
     if index!=sequence or verb not in permitted or not row.endswith(b'\\n'):
         raise ValueError()
     if verify_window and (sequence==1 or verb in ('prepare','apply')):
-        verify_window(verb,expected)
-    reply=namespace['remote_result'](verb,packet,worker,discovery,expected)
+        window_instance=verify_window(verb,expected)
+    elif sequence==1 and verb=='inspect-runtime' and 'apply' in permitted:
+        identity=namespace['tunnel_instance'](namespace['home_for_uid']())
+        window_instance=namespace['digest'](namespace['dump'](identity))
+    if verb=='apply':
+        if not isinstance(window_instance,str) or len(window_instance)!=64:
+            raise ValueError()
+        reply=namespace['remote_result'](verb,packet,worker,discovery,expected,window_instance=window_instance)
+    else:
+        reply=namespace['remote_result'](verb,packet,worker,discovery,expected)
     if verify_window and verb=='prepare' and 'result' in reply:
         if reply['result'].get('status')!='prepared':
             raise ValueError()

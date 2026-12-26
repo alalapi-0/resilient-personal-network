@@ -101,7 +101,8 @@ class GuardTest(unittest.TestCase):
             self.link.unlink()
         if args[:2]==('show',family.GUARD+'.service'):
             return Mock(stdout=('LoadState=loaded\nFragmentPath='+str(self.units/(family.GUARD+'.service'))+
-                               '\nExecStart='+self.plan['worker']+' guarded-rollback --expected '+self.token).encode())
+                               '\nExecStart='+self.plan['worker']+' guarded-rollback --expected '+self.token+
+                               ' --guard-deadline '+str(self.plan['deadline'])).encode())
         return Mock(stdout=b'Fri in the future\n')
 
     def test_guard_armed_and_verified_before_any_switch(self):

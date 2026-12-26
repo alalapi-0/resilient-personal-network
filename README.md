@@ -12,7 +12,9 @@ SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/ma
 - 同一准备命令在核实上一版后预先组好 Mac 换机包。它用原安装锁，保留原包中其余文件，只合入七项隧道程序。`mac_maintenance=staged` 表示新目录已核，现役任务不变。`current` 表示生成的内容与安装回执一致。准备不会加载新任务或触发换机。安装锁忙、原登记变化、包被改动等情况报 `FAMILY_MAC_STAGE_UNCONFIRMED`，不再申请新的 Linux 准备。正式切换时安装器仍从当时的受管来源计算摘要，仅在完全相符时复用候选目录。回归用 `PYTHONPATH=scripts:tests python3 -B -m unittest test_rotation_maintenance test_backup_family_program test_rotate_backup_ssh`。
 - 准备后可用 `python3 -B scripts/manage_backup_family.py inspect-window`。它用独立管理会话和一次日常登录核对同一主机、用户、系统卷。临时进程只接收现役核对和原申请查询。两段耗时以毫秒计，不含首次登录和传送。空闲读数只代表取样时刻。会话结束即退出，不创建长期服务。
 - 同代申请已为 `prepared` 且仍运行受支持的上一版时，可用 `python3 -B scripts/manage_backup_family.py inspect-window --wait-idle 120` 只读等一次。参数为 1 至 300 秒，仅计算等待关闭事件的时间。Linux 只等原 SSH 子进程已有的 1 至 8 条本机转发连接关闭，收到全部事件再核空闲。原本空闲时返回 `idle_event=idle`，确认释放后返回 `released`。漏报或超时返回 `FAMILY_IDLE_EVENT_TIMEOUT`，无法核实返回 `FAMILY_IDLE_UNCONFIRMED`。均不切换，不后台重试。等待时不占换机锁，事后锁忙则返回 `FAMILY_ROTATION_BUSY`。
-- 仅在已获准短暂中断且满足上述前提时，可给下述 `upgrade-tunnel` 加同一选项。不可与 `--receipt` 或 `--via-current-backup` 同用。派发前复核登记、原申请、服务实例、SSH 子进程和空闲状态。派发后由已准备的 Linux 程序接手，约两秒后再核同代程序和当时的空闲状态。它不锁定派发时的进程，期间自然重启的新进程可能再次重启。不要将此命令设成定时任务。
+- 仅在已获准短暂中断且满足上述前提时，可给下述 `upgrade-tunnel` 加同一选项。不可与 `--receipt` 或 `--via-current-backup` 同用。不要将此命令设成定时任务。
+- 升级使用本版两端程序和对应的准备申请。以开始等候时或首次核验时的 Linux 服务实例、主进程和 SSH 子进程为准。派发前核登记和空闲，延迟执行的 Linux 程序在临时文件同步后、替换配置前再核同一实例和空闲。期间换过进程或有人接入时停止。检查和重启之间仍有短暂间隔。不同版本的准备申请分别保留，旧程序不具备这项保护。
+- 切换前原服务恰好以 78 退出时，只有实例、配置、原申请和回执均吻合才恢复原部署记录，交回原巡检判定。此处不启动、不增加重试次数，也不证明隧道可用。先写回原确认记录，再撤销定时保护。若写回后中断，同一保护任务只能核对原件并完成清理。无法核实则保留现场。
 - 在 Linux 本仓用普通用户执行 `RPN_TEST_IDLE_EVENT=1 PYTHONPATH=scripts:tests python3 -B -m unittest test_rotate_backup_ssh.LoopbackEvents` 可单测回环关闭事件和管理会话中断。只用临时套接字，不连接生产服务。
 - `python3 -B scripts/manage_backup_family.py upgrade-tunnel` 是需要明确授权的维护入口。只用于同一登记下的受支持升级。它先核主备同机和空闲，按需仅替换已安装 Mac 换机任务内的隧道相关程序，再复用受保护的 Linux 双栈准备和切换。准备阶段保留当前恢复回执。正式切换会短暂重启反向 SSH，发现有连接时停止。切换前未写入新配置则恢复原确认状态，切换后失败按现有定时保护回到已核的 IPv4 入口。不在普通状态检查或巡检中调用该升级命令。
 - 保留原 Mac 审批清单及 Linux IPv4 文件。双栈程序独立携带已核的 Linux SSH 实现，现役 Mac 换机包须能识别。更新后交叉核对受管进程、物理套接字、原主机和日常新登录。若回执不明，先用 `inspect-runtime` 和原事务状态查证，不重复执行切换。

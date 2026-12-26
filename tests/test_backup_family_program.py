@@ -60,6 +60,7 @@ class FamilyProgram(unittest.TestCase):
         family.atomic(self.receipt,family.dump(self.prior))
         family.atomic(self.drop,unit(actual).encode())
         self.running = self.mock(family,'running',return_value=(actual,31,{}))
+        self.instance = self.mock(family,'tunnel_instance',return_value=(actual,31,'e'*32,'45'))
 
     def mock(self,mod,name,**kwargs):
         return self.stack.enter_context(patch.object(mod,name,**kwargs))
@@ -151,6 +152,129 @@ class FamilyProgram(unittest.TestCase):
         self.assertEqual(self.action('confirm',token)['status'],'confirmed')
         self.assertEqual(self.action('inspect-runtime')['status'],'current')
         self.assertEqual(self.action('prepare')['status'],'current')
+
+    def test_window_instance_must_still_match_before_arming(self):
+        token=self.action('prepare')['expected']
+        guard=self.mock(family,'arm_guard')
+        with self.assertRaisesRegex(family.FamilyError,'family_instance_changed'):
+            family.control(self.home,'apply',self.packet,self.next,self.discovery,token,
+                           window_instance='0'*64)
+        before=self.instance.return_value
+        self.instance.side_effect=[before,before,(*before[:3],'46')]
+        with self.assertRaisesRegex(family.FamilyError,'family_instance_changed'):
+            self.action('apply',token)
+        guard.assert_not_called()
+        self.system.assert_not_called()
+        self.assertEqual(self.receipt.read_bytes(),family.dump(self.prior))
+
+    def guarded(self):
+        token=self.action('prepare')['expected']
+        def arm(home,plan,receipt):
+            plan.update(state='pending',deadline=int(family.time.time())+300)
+            family.atomic(receipt,family.dump(plan))
+        self.mock(family,'arm_guard',side_effect=arm)
+        self.system.side_effect=None
+        self.assertEqual(self.action('apply',token)['status'],'pending')
+        plan=json.loads(self.receipt.read_bytes())
+        self.assertEqual(plan['source_instance'],family.digest(family.dump(self.instance.return_value)))
+        self.mock(family,'__file__',new=plan['worker'])
+        self.mock(family,'home_for_uid',return_value=self.home)
+        self.mock(family.time,'sleep')
+        self.mock(family,'properties',return_value={})
+        self.mock(family,'cleanup_guard')
+        self.ctl=self.mock(family,'ctl')
+        return token,plan
+
+    def test_reconnection_or_late_forward_during_guard_retains_live_service(self):
+        token,plan=self.guarded()
+        args,pid,inv,child=original=self.instance.return_value
+        for changed in [(args,pid,'c'*32,child),(args,pid+1,inv,child),(args,pid,inv,'46'),
+                        'missing','busy']:
+            with self.subTest(change=changed):
+                trial=plan.copy()
+                if changed=='missing':
+                    del trial['source_instance']
+                family.atomic(self.receipt,family.dump(trial))
+                self.instance.return_value=original if isinstance(changed,str) else changed
+                self.idle.return_value=changed!='busy'
+                with self.assertRaisesRegex(family.FamilyError,'family_live_sessions|family_instance_changed'):
+                    family.local_job('guarded-switch',token)
+                self.assertEqual(self.receipt.read_bytes(),family.dump(self.prior))
+                self.assertEqual(self.drop.read_text(),self.prior['after'])
+                self.assertEqual(list(self.drop.parent.iterdir()),[self.drop])
+                self.assertNotIn('restart',[c.args[0] for c in self.ctl.call_args_list])
+        self.system.assert_called_once()
+
+    def test_guard_switches_once_when_original_instance_and_idle_survive(self):
+        token,plan=self.guarded()
+        with patch.object(family,'verify_current',return_value='ipv6'):
+            self.assertEqual(family.local_job('guarded-switch',token)['status'],'switched')
+        self.assertEqual(self.drop.read_text(),plan['after'])
+        self.assertEqual([c.args for c in self.ctl.call_args_list if c.args[0]=='restart'],
+                         [('restart',family.UNIT)])
+        with self.assertRaisesRegex(family.FamilyError,'family_guard_expired'):
+            family.local_job('guarded-switch',token)
+
+    def test_exact_failed_predecessor_returns_to_regular_patrol_without_an_extra_start(self):
+        token,plan=self.guarded()
+        args,pid,inv,_=self.instance.return_value
+        failed=dict(ActiveState='failed',SubState='failed',Result='exit-code',ExecMainCode='1',
+                    ExecMainStatus='78',InvocationID=inv,ExecMainPID=str(pid),Job='0')
+        family.properties.return_value=failed
+        def current(home,allow_inactive=False):
+            if not allow_inactive:
+                raise family.FamilyError('family_main_process_unverified')
+            return args,0,failed
+        self.running.side_effect=current
+        with self.assertRaisesRegex(family.FamilyError,'family_main_process_unverified'):
+            family.local_job('guarded-switch',token)
+        self.assertEqual(self.receipt.read_bytes(),family.dump(self.prior))
+        self.assertEqual(self.drop.read_text(),self.prior['after'])
+        family.cleanup_guard.assert_called_once()
+        self.ctl.assert_not_called()
+        self.system.assert_called_once()
+
+    def test_different_or_ambiguous_failure_keeps_guard_and_pending_receipt(self):
+        _,plan=self.guarded()
+        args,pid,inv,_=self.instance.return_value
+        failed=dict(ActiveState='failed',SubState='failed',Result='exit-code',ExecMainCode='1',
+                    ExecMainStatus='78',InvocationID=inv,ExecMainPID=str(pid),Job='0')
+        for change in (dict(InvocationID='4'*32),dict(ExecMainPID='44'),dict(ExecMainStatus='75'),
+                       dict(Job='34'),dict(Result='signal'),dict(SubState='exited')):
+            with self.subTest(change=change):
+                props=dict(failed,**change)
+                family.properties.return_value=props
+                self.running.return_value=args,0,props
+                with self.assertRaisesRegex(family.FamilyError,'family_failed_source_unconfirmed'):
+                    family.repair_owned_guard(self.home,plan,self.receipt)
+                self.assertEqual(self.receipt.read_bytes(),family.dump(plan))
+                self.assertEqual(self.drop.read_text(),self.prior['after'])
+        family.cleanup_guard.assert_not_called()
+        self.ctl.assert_not_called()
+
+    def test_write_failure_keeps_guard_and_cleanup_after_restore_is_idempotent(self):
+        token,plan=self.guarded()
+        plan.update(state='switching')
+        family.atomic(self.receipt,family.dump(plan))
+        with patch.object(family.os,'replace',side_effect=OSError('storage')):
+            with self.assertRaises(OSError):
+                family.rollback(self.home,plan,self.receipt)
+        family.cleanup_guard.assert_not_called()
+        self.assertEqual(self.receipt.read_bytes(),family.dump(plan))
+        family.cleanup_guard.side_effect=OSError('cleanup interrupted')
+        with self.assertRaises(OSError):
+            family.rollback(self.home,plan,self.receipt)
+        self.assertEqual(self.receipt.read_bytes(),family.dump(self.prior))
+        family.cleanup_guard.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(family.FamilyError,'family_guard_receipt_drift'):
+            family.local_job('guarded-rollback','f'*32,plan['deadline'])
+        family.cleanup_guard.assert_not_called()
+        self.assertEqual(family.local_job('guarded-rollback',token,plan['deadline']),
+                         family.receipt_info(self.prior))
+        family.cleanup_guard.assert_called_once()
+        self.assertEqual(family.cleanup_guard.call_args.args[1]['expected'],token)
+        self.assertEqual(self.receipt.read_bytes(),family.dump(self.prior))
+        self.ctl.assert_not_called()
 
 
 class PackagedProgram(unittest.TestCase):

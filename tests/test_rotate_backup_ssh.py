@@ -236,17 +236,18 @@ class IdleWindowTests(unittest.TestCase):
     def setUp(self):
         self.live=dict(status='predecessor_verified',family='ipv6',idle=False)
         self.proposal=dict(status='prepared',family='ipv6',expected='a'*32)
-        self.unit=Mock(stdout=b'b'*32+b'\n')
+        self.props=dict(ActiveState='active',InvocationID='b'*32)
         self.table=Mock(stdout=(b'ESTAB 0 0 [::1]:111 [::1]:123 users:(("ssh",pid=45,fd=2))\n'
             b'ESTAB 0 0 127.0.0.1:321 127.0.0.1:123 users:(("ssh",pid=45,fd=3))\n'
             b'ESTAB 0 0 127.0.0.1:567 127.0.0.1:123 users:(("ssh",pid=46,fd=2))\n'))
         self.ns=dict(home_for_uid=lambda:Path('/fixture'), UNIT='fixture.service',
-            ctl=Mock(return_value=self.unit),running=Mock(return_value=(['fixture'],34,{})),
+            tunnel_instance=family_linux.tunnel_instance,digest=family_linux.digest,dump=family_linux.dump,
             material=Mock(return_value=dict(local_port=123)),system=Mock(return_value=self.table),
             remote_result=Mock(side_effect=lambda verb,*_:dict(result={
                 'status':self.proposal,'inspect-runtime':self.live}[verb].copy())))
         stack=contextlib.ExitStack()
         self.addCleanup(stack.close)
+        stack.enter_context(patch.object(family_linux,'running',return_value=(['fixture'],34,self.props)))
         stack.enter_context(patch.object(Path,'read_text',return_value='45\n'))
         stack.enter_context(patch.object(os,'readlink',return_value='/usr/bin/ssh'))
         self.wait=stack.enter_context(patch.object(families,'wait_for_close',side_effect=self.close))
@@ -262,7 +263,8 @@ class IdleWindowTests(unittest.TestCase):
         event,verify=self.gate()
         self.wait.assert_called_once_with([321],123,30,'stream')
         self.assertEqual(event,'released')
-        verify('apply','a'*32)
+        self.assertEqual(verify('apply','a'*32),family_linux.digest(
+            family_linux.dump((['fixture'],34,'b'*32,'45'))))
         with self.assertRaises(ValueError):
             verify('apply','d'*32)
         with self.assertRaises(ValueError):
@@ -282,9 +284,20 @@ class IdleWindowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify('check',None)
         self.live['idle']=True
-        self.unit.stdout=b'e'*32
+        self.props['InvocationID']='e'*32
         with self.assertRaises(ValueError):
             verify('prepare',None)
+
+    def test_active_instance_and_single_ssh_child_required(self):
+        for bad in (dict(InvocationID='0'*32),dict(InvocationID=''),dict(ActiveState='activating')):
+            with patch.dict(self.props,bad),self.assertRaisesRegex(family_linux.FamilyError,'instance_unconfirmed'):
+                self.gate()
+        for children in ('', '0', '45 46'):
+            with patch.object(Path,'read_text',return_value=children),self.assertRaises(family_linux.FamilyError):
+                self.gate()
+        with patch.object(os,'readlink',return_value='/usr/bin/other'),self.assertRaises(family_linux.FamilyError):
+            self.gate()
+        self.wait.assert_not_called()
 
     def test_missing_event_does_not_grant_a_check_or_an_action(self):
         self.wait.side_effect=None
@@ -477,6 +490,35 @@ class ManagementSessionTests(unittest.TestCase):
                             input=data,capture_output=True,timeout=4)
         self.assertNotEqual(proc.returncode,0)
         self.assertEqual(proc.stdout,b'ready\n')
+
+    def test_one_process_binds_apply_to_the_linux_inspection_not_to_mac_input(self):
+        import zlib
+        worker=b"""import hashlib,json
+def tunnel_instance(home):
+    return (['local'],22,'a'*32,'44')
+def home_for_uid():
+    return 'fixture'
+def dump(obj):
+    return json.dumps(obj).encode()
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+def remote_result(verb,packet,source,discovery,expected,*,window_instance=None):
+    if verb=='apply':
+        assert window_instance==digest(dump(tunnel_instance('fixture')))
+    return {'result':{'status':verb}}
+"""
+        blob=zlib.compress(worker)
+        packet=dict(self.packet,worker_sha=family_linux.digest(worker))
+        start=family_linux.dump([len(blob),packet])+blob
+        for verbs in (['inspect-runtime','status','apply'],['apply'],['status','apply']):
+            data=start+b''.join(family_linux.dump([i,verb,{'window_instance':'b'*64},None])
+                                 for i,verb in enumerate(verbs,1))
+            proc=subprocess.run([sys.executable,'-IB','-c',
+                "permitted=('inspect-runtime','status','apply')\n"+families.FRAME],
+                input=data,capture_output=True,timeout=5)
+            self.assertEqual(proc.returncode==0,verbs[0]=='inspect-runtime')
+            self.assertEqual(b'apply' in proc.stdout,proc.returncode==0)
+            self.assertNotIn(b'window_instance',proc.stdout)
 
     def test_server_rejects_tampered_code_before_loading(self):
         import zlib
