@@ -255,6 +255,23 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             m.public_json(command+['import time;time.sleep(1)'],None,.1)
 
+    def test_narrow_tunnel_update_carries_forward_unrelated_installed_programs(self):
+        before = {k:(b'old',False) for k in install.TUNNEL_FILES}
+        before.pop('remote-project-review/native/ssh_backup_runtime.py')
+        before['server'] = (b'installed',True)
+        after = {k:(b'new',False) for k in install.TUNNEL_FILES}
+        after.update(server=(b'unrelated',False), extra=(b'new file',False))
+        built = install.tunnel_files(before,after)
+        self.assertEqual(built['server'],before['server'])
+        self.assertNotIn('extra',built)
+        self.assertTrue(all(built[k]==after[k] for k in install.TUNNEL_FILES))
+        self.assertEqual(install.tunnel_files(built,after),built)
+        with self.assertRaises(ValueError):
+            install.tunnel_files({},after)
+        after.pop('remote-project-review/native/ssh_backup_runtime.py')
+        with self.assertRaises(ValueError):
+            install.tunnel_files(before,after)
+
     def test_pinned_release_preserves_sibling_generator_and_rejects_extra_code(self):
         with tempfile.TemporaryDirectory() as folder:
             owner = Path(folder).resolve()
@@ -265,7 +282,7 @@ class WorkflowTests(unittest.TestCase):
                 src.write_text('# placeholder fixture\n')
             native = owner / 'remote-project-review/native'
             native.mkdir(mode=0o700, parents=True)
-            for filename in ('__init__.py','vps_transport_release.py','ssh_backup_doctor.py'):
+            for filename in ('__init__.py','vps_transport_release.py','ssh_backup_doctor.py','ssh_backup_runtime.py'):
                 (native/filename).write_text('# placeholder fixture\n')
             root = owner / 'installed'
             root.mkdir(mode=0o700)

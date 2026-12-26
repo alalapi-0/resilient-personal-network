@@ -40,7 +40,7 @@ SOURCE_SCRIPTS = {
 TEMPLATE_SUFFIXES = {'.json', '.template', '.plist', '.service', '.timer', '.txt'}
 
 
-def collect_files(repo):
+def collect_files(repo, *, legacy=False):
     contents = {}
     def include(relative, path):
         registry.safe_path(path)
@@ -66,7 +66,8 @@ def collect_files(repo):
                     continue
             include(PROJECT + '/' + path.relative_to(repo).as_posix(), path)
     # backup_release.generator uses a sibling checkout and checks these files again.
-    for filename in ('__init__.py', 'vps_transport_release.py', 'ssh_backup_doctor.py'):
+    native = ('__init__.py', 'vps_transport_release.py', 'ssh_backup_doctor.py')
+    for filename in native if legacy else (*native,'ssh_backup_runtime.py'):
         key = 'remote-project-review/native/' + filename
         include(key, repo.parent / key)
     require(all(PROJECT + '/' + key in contents for key in REQUIRED) and len(contents) <= 200)
@@ -81,7 +82,10 @@ def signature(contents):
 
 def verify_release(target, name):
     registry.root_directory(target)
-    contents = collect_files(target / PROJECT)
+    # Old receipts commit to the original file set. An omitted file from
+    # a successor still fails the full release digest and exact-tree check.
+    legacy = not os.path.lexists(target/'remote-project-review/native/ssh_backup_runtime.py')
+    contents = collect_files(target / PROJECT, legacy=legacy)
     require(signature(contents) == name)
     # An extra importable .so or .pyc is also a change, even if it falls
     # outside the source-file allowlist used to assemble a release.
@@ -162,6 +166,34 @@ def installed_entry():
     return target / PROJECT / REQUIRED[0]
 
 
+TUNNEL_FILES = frozenset({
+    'remote-project-review/native/ssh_backup_runtime.py',
+    'remote-project-review/native/vps_transport_release.py',
+    *(PROJECT+'/scripts/'+k for k in ('install_rotation_maintenance.py','manage_backup_family.py',
+        'rotation_maintenance.py','lib/backup_family_linux.py','lib/backup_linux_adoption.py')),
+})
+
+
+def tunnel_files(previous, candidate):
+    """Carry unrelated installed programs forward verbatim, including the purchase gate."""
+    require(TUNNEL_FILES<=candidate.keys())
+    baseline = 'remote-project-review/native/ssh_backup_runtime.py'
+    require((TUNNEL_FILES-{baseline})<=previous.keys())
+    result = dict(previous)
+    for name in TUNNEL_FILES:
+        result[name] = candidate[name]
+    return result
+
+
+def scoped_source(repo, root, receipt):
+    require(receipt is not None)
+    previous = root/'releases'/receipt['release']
+    verify_release(previous,receipt['release'])
+    base = collect_files(previous/PROJECT,legacy=not (previous/'remote-project-review/native/ssh_backup_runtime.py').exists())
+    require(signature(base)==receipt['release'])
+    return tunnel_files(base,collect_files(repo))
+
+
 def manage(action):
     root = directory()
     agents = Path.home() / 'Library' / 'LaunchAgents'
@@ -182,16 +214,23 @@ def manage(action):
             before = check_receipt(registry.read_public(receipt_file), root, path)
         elif path.exists() or path.is_symlink() or ctl('print', service, check=False) == 0:
             raise ValueError('unowned installation')
-        if action == 'install':
+        if action in ('install','upgrade-tunnel'):
             repo = Path(__file__).resolve().parents[1]
-            target = release(root, collect_files(repo))
-            require(signature(collect_files(repo)) == target.name)
+            def source():
+                return scoped_source(repo,root,before) if action=='upgrade-tunnel' else collect_files(repo)
+            if action=='upgrade-tunnel':
+                require(before is not None and ctl('print',service,check=False)==0)
+            target = release(root, source())
+            require(signature(source()) == target.name)
             pending = root / 'pending'
             pending.mkdir(mode=0o700, exist_ok=True)
             registry.root_directory(pending)
             data = plist_for(target)
             after = {'schema': 1, 'release': target.name, 'plist_sha256': hashlib.sha256(data).hexdigest()}
             running = ctl('print', service, check=False) == 0
+            if action=='upgrade-tunnel':
+                require(running and registry.read_public(receipt_file)==registry.encode(before)
+                        and check_receipt(registry.encode(before),root,path)==before)
             if before != after:
                 if running:
                     stop_when_idle(root, service)

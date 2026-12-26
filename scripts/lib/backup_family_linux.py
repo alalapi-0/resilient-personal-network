@@ -22,12 +22,19 @@ import tempfile
 import time
 import uuid
 
+# Only the Mac release builder sets this in a content-addressed Linux worker.
+# Original Mac assets and the Linux IPv4 fallback remain byte-for-byte pinned.
+BUNDLED_TUNNEL = None
+LEGACY_WORKER = '48dd336a8afe20ef8d1143d6f1259db4e3449d04d0b25291e8b9f1e3576b6c2b'
+LEGACY_TUNNEL = '57e1a5a2eac6d7a14124abd5891cbf440f50ef51bc402169e1bf6ae799354685'
+NEXT_TUNNEL = '9bb85333c0c22d1a6e1140e10590d36b7745b3d87cf868b778846f1f9e32313e'
+
 UNIT = 'lab-ssh-backup.service'
 DROP = '99-rpn-vps-adoption.conf'
 MARKER = '# Managed by RPN backup Linux adoption\n'
 GUARD = 'rpn-backup-family-guard'
 HEX = re.compile(r'[a-f0-9]{64}\Z')
-ACTIONS = ('prepare', 'apply', 'status', 'verify', 'confirm', 'rollback')
+ACTIONS = ('inspect-runtime', 'prepare', 'apply', 'status', 'verify', 'confirm', 'rollback')
 
 
 class FamilyError(RuntimeError):
@@ -147,8 +154,19 @@ def owned_material(home, worker, transport, config_sha):
 
 def family_runtime(home, packet, argv):
     family, _, runtime = owned_material(home, Path(argv[3]), Path(argv[6]), argv[8])
-    check(family['worker_sha'] == packet['family_worker_sha'] and family['runtime_sha'] == packet['runtime_sha'],
-          'family_code_unverified')
+    check(family['runtime_sha']==packet['runtime_sha'],'family_code_unverified')
+    if family['worker_sha']!=packet['family_worker_sha']:
+        # Independently authenticate the one existing confirmed predecessor.
+        # This cannot authorize an unknown worker or turn a proposal into adoption.
+        check(family['worker_sha']==LEGACY_WORKER and family['runtime_sha']==LEGACY_TUNNEL,
+              'family_code_unverified')
+        previous=json.loads(read(paths(home)[2]/'receipt.json'))
+        check(previous['state']=='confirmed' and previous['after_args']==argv
+              and previous['after'].encode()==before_bytes(paths(home)[1])
+              and previous['packet']['worker_sha']==LEGACY_WORKER
+              and previous['packet']['runtime_sha']==LEGACY_TUNNEL
+              and previous['packet']['registry_sha']==family['vps_registry_sha256']
+              and previous['packet']['generation']==family['manifest_sha256'],'family_predecessor_unverified')
     return runtime
 
 
@@ -243,6 +261,26 @@ def choose_connect(cfg, address, mode, original, ipv6_connect=connect6):
     return original(cfg)
 
 
+def relay_release_delay(code, reason, diag, cfg, elapsed):
+    """Reserve one server liveness window before systemd's existing retry.
+
+    Outbound traffic can keep reaching the relay after inbound traffic stops.
+    Count from client exit, not from the first missed reply. The relay may
+    take a fourth interval to close (30 s, max 3). RestartSec adds margin.
+    An intervening reset or broken pipe is not a confirmed remote close.
+    This never grants a retry or infers authentication from a route marker.
+    """
+    if (code == 75 and reason == 'transport-disconnected'
+            and diag.get('schema') == 1 and diag.get('ssh_returncode') == 255
+            and diag.get('ssh_exit_kind') == 'exit-nonzero'
+            and diag.get('failure_class') in ('timeout', 'disconnect')
+            and diag.get('fdpass_marker_observed') is True
+            and diag.get('route_marker') in ('physical-direct', 'default-route')
+            and elapsed >= max(cfg['ssh_timeout'], cfg['alive_interval'] * (cfg['alive_count'] - 1))):
+        return 30 * (3 + 1)
+    return 0
+
+
 def run_tunnel(mode, config, config_sha):
     # Reuse the pinned runtime's SSH argv, named credential handoff, fd passing,
     # error classification and lifetime. Only its socket chooser is extended.
@@ -250,6 +288,11 @@ def run_tunnel(mode, config, config_sha):
     fam, _, runtime = owned_material(home_for_uid(), worker, config, config_sha)
     raw = read(runtime)
     check(digest(raw) == fam['runtime_sha'], 'family_native_source_drift')
+    if BUNDLED_TUNNEL is not None:
+        predecessor, successor, program = BUNDLED_TUNNEL
+        check(predecessor==fam['runtime_sha'] and predecessor in (LEGACY_TUNNEL,NEXT_TUNNEL)
+              and successor==NEXT_TUNNEL and digest(program)==successor,'family_program_drift')
+        raw = program
     native = {'__name__':'approved_tunnel','__file__':str(runtime)}
     exec(compile(raw,str(runtime),'exec'),native)
     cfg = native['read_config'](config,config_sha)
@@ -258,7 +301,14 @@ def run_tunnel(mode, config, config_sha):
         native['command'] = lambda c,p,h,credentials: original(c,p,h,credentials,runtime=str(worker))
         if 'diagnostic' in inspect.signature(native['tunnel']).parameters:
             diag = {}
+            started = time.monotonic()
             code, reason = native['tunnel'](cfg,config,config_sha,diagnostic=diag)
+            delay = relay_release_delay(code, reason, diag, cfg, time.monotonic() - started)
+            if delay:
+                print('LAB_SSH_BACKUP_RELEASE_WAIT_V1 ' + json.dumps({'seconds': delay}), flush=True)
+                time.sleep(delay)
+            # The journal reader pairs diagnostic and terminal event within
+            # two seconds. Publish them together, after the cooldown.
             print('LAB_SSH_BACKUP_DIAGNOSTIC_V1 ' + json.dumps(diag),flush=True)
         else:
             code, reason = native['tunnel'](cfg,config,config_sha)
@@ -422,6 +472,25 @@ def verify_current(home, plan, family, wait=0):
         time.sleep(.6)
 
 
+def tunnel_idle(pid):
+    """Only the upstream socket may belong to the exact SSH child during an upgrade."""
+    children=Path('/proc/%d/task/%d/children'%(pid,pid))
+    before=children.read_text().split()
+    if len(before)!=1 or not before[0].isdigit():
+        return False
+    # Unlike the route check, include connecting sockets. Ambiguity stops adoption.
+    lines=system(['/usr/bin/ss','-Hntp']).stdout.decode().splitlines()
+    owned=[line.split() for line in lines if before[0] in re.findall(r'"ssh",pid=(\d+),fd=',line)]
+    return (len(owned)==1 and owned[0][0]=='ESTAB' and children.read_text().split()==before)
+
+
+def upgrade_idle(home,plan):
+    if 'source_args' in plan:
+        args,pid,_=running(home)
+        check(args==plan['source_args'] and tunnel_idle(pid) and running(home)[:2]==(args,pid),
+              'family_live_sessions')
+
+
 def rollback(home,plan,receipt):
     _,drop,_=paths(home)
     before=plan['before'].encode() if plan['before'] is not None else None
@@ -432,6 +501,17 @@ def rollback(home,plan,receipt):
     props=properties()
     check(background_material(home,props,drop)==plan['background'],'family_unit_drift')
     cfg = material(home,plan['packet'],plan['before_args'])
+    if 'source_args' in plan and present==plan['source'].encode():
+        # A late connection can arrive after arming. No switch happened.
+        # Return the exact confirmed receipt without bouncing an in-use tunnel.
+        family=verify_source(home,plan)
+        prior=read(paths(home)[2]/('confirmed-'+plan['prior']+'.json'))
+        check(proposal(home,receipt,json.loads(prior),plan['packet'])['expected']==plan['expected'],
+              'family_proposal_drift')
+        if 'deadline' in plan:
+            cleanup_guard(home,plan)
+        atomic(receipt,prior)
+        return dict(status='unchanged',expected=plan['expected'],family=family)
     if present!=before:
         if before is None:
             drop.unlink()
@@ -500,6 +580,36 @@ def verify_source(home, plan):
     return 'ipv4'
 
 
+def proposal_path(receipt,prior,packet):
+    return receipt.with_name('proposal-'+digest(dump([prior,packet]))+'.json')
+
+
+def proposal(home,receipt,prior,packet):
+    """A staged upgrade must not disable recovery of the running generation."""
+    check(prior['state']=='confirmed' and prior['packet']['worker_sha']==LEGACY_WORKER
+          and prior['packet']['runtime_sha']==LEGACY_TUNNEL
+          and {**prior['packet'],'worker_sha':packet['worker_sha']}==packet,'family_source_not_current')
+    path=proposal_path(receipt,prior,packet)
+    if not path.exists() and not path.is_symlink():
+        return None
+    plan=json.loads(read(path))
+    check(plan['state']=='prepared' and plan['packet']==packet and plan['prior']==prior['expected']
+          and plan['source_args']==prior['after_args'] and plan['source']==prior['after']
+          and plan['before_args']==prior['before_args'] and plan['before']==prior['before']
+          and plan['background']==prior['background'] and re.fullmatch('[0-9a-f]{32}',plan['expected']),
+          'family_proposal_drift')
+    args=plan['before_args'].copy()
+    args[3]=plan['worker']
+    check(args==plan['after_args'] and plan['after']==MARKER+'[Service]\nExecStart=\nExecStart='+' '.join(args)+'\n',
+          'family_proposal_drift')
+    fam,_,_=owned_material(home,Path(args[3]),args[6],args[8])
+    old,_,_=owned_material(home,Path(prior['worker']),args[6],args[8])
+    check(fam=={**old,'worker_sha':packet['worker_sha']} and old['worker_sha']==LEGACY_WORKER
+          and old['runtime_sha']==LEGACY_TUNNEL and old['manifest_sha256']==packet['generation']
+          and old['vps_registry_sha256']==packet['registry_sha'],'family_proposal_drift')
+    return plan
+
+
 def stage_files(home,packet,worker_source,discovery,receipt,prior=None):
     _,drop,state=paths(home)
     actual,pid,props=running(home)
@@ -556,8 +666,13 @@ def stage_files(home,packet,worker_source,discovery,receipt,prior=None):
             atomic(saved,previous)
         plan.update(before=prior['before'],source=prior['after'],source_args=actual,prior=prior['expected'])
     verify_source(home,plan)
-    atomic(receipt,dump(plan))
-    check(read(receipt)==dump(plan),'family_receipt_write_failed')
+    target=proposal_path(receipt,prior,packet) if prior else receipt
+    if prior:
+        check(not os.path.lexists(target) and read(receipt)==previous,'family_preimage_drift')
+    atomic(target,dump(plan))
+    check(read(target)==dump(plan),'family_receipt_write_failed')
+    if prior:
+        check(proposal(home,receipt,prior,packet)==plan and read(receipt)==previous,'family_proposal_drift')
     return dict(receipt_info(plan),family=source_family)
 
 
@@ -607,6 +722,7 @@ def local_job(mode,expected):
             ctl('is-active','--quiet',GUARD+'.timer')
             plan['state']='switching'
             atomic(receipt,dump(plan))
+            upgrade_idle(home,plan)
             atomic(drop,plan['after'].encode())
             ctl('daemon-reload')
             ctl('restart',UNIT,timeout=25)
@@ -621,6 +737,27 @@ def local_job(mode,expected):
             raise
 
 
+def inspect_runtime(home,packet,receipt):
+    """Check an active family release and the upgrade edge without staging or restarting."""
+    before=read(receipt)
+    prior=json.loads(before)
+    check(prior['state']=='confirmed' and {**prior['packet'],'worker_sha':packet['worker_sha']}==packet,
+          'family_preimage_drift')
+    args,pid,props=running(home)
+    check(args==prior['after_args'] and prior['worker']==args[3]
+          and background_material(home,props,paths(home)[1])==prior['background'],'family_preimage_drift')
+    family_runtime(home,dict(runtime_sha=packet['runtime_sha'],family_worker_sha=packet['worker_sha']),args)
+    current,_,_=owned_material(home,Path(args[3]),args[6],args[8])
+    check(current['worker_sha']==prior['packet']['worker_sha']
+          and current['manifest_sha256']==packet['generation']
+          and current['vps_registry_sha256']==packet['registry_sha'],'family_source_not_current')
+    material(home,packet,args)
+    selected=verify_current(home,prior,('ipv4','ipv6'))
+    check(running(home)[:2]==(args,pid) and read(receipt)==before,'family_preimage_drift')
+    return dict(status='current' if current['worker_sha']==packet['worker_sha'] else 'predecessor_verified',
+                family=selected, idle=tunnel_idle(pid))
+
+
 def control(home,action,packet,worker_source,discovery,expected):
     check(os.getuid()!=0 and packet['linux_user']==pwd.getpwuid(os.getuid()).pw_name
           and socket.gethostname().split('.')[0]==packet['linux_host'] and HEX.fullmatch(packet['registry_sha'])
@@ -629,6 +766,8 @@ def control(home,action,packet,worker_source,discovery,expected):
     os.umask(0o077)
     state=paths(home)[2]
     receipt=state/'receipt.json'
+    if action=='inspect-runtime':
+        return inspect_runtime(home,packet,receipt)
     if action=='status' and not receipt.exists():
         return visible(home,packet,None)
     with locked(state):
@@ -640,12 +779,25 @@ def control(home,action,packet,worker_source,discovery,expected):
                   'family_previous_transaction_pending')
             atomic(state/('receipt-'+plan['packet']['generation']+'.json'),dump(plan))
             plan=None
+        if plan and plan['state']=='confirmed' and plan['packet']['worker_sha']!=packet['worker_sha']:
+            prior=plan
+            plan=proposal(home,receipt,prior,packet)
+            if plan is None:
+                if action=='status':
+                    return dict(status='previously_adopted', family=verify_current(home,prior,('ipv4','ipv6')))
+                check(action=='prepare','family_prepare_required')
+                return stage_files(home,packet,worker_source,discovery,receipt,prior=prior)
+            check(action in ('prepare','apply','status','rollback'),'family_successor_unconfirmed')
+            if action=='prepare':
+                check(discovery.get('status')=='verified' and discovery['vps_registry_sha256']==packet['registry_sha']
+                      and discovery['manifest_sha256']==packet['generation'] and discovery['ssh_port']==packet['ssh_port']
+                      and discovery['ipv6']==json.loads(read(Path(plan['worker']).with_name('family.json')))['ipv6'],
+                      'family_discovery_drift')
+                return dict(receipt_info(plan),family=verify_source(home,plan))
         if action=='status':
             return visible(home,packet,plan)
         if action=='prepare':
             if plan and plan['state']=='confirmed':
-                if plan['packet']['worker_sha']!=packet['worker_sha']:
-                    return stage_files(home,packet,worker_source,discovery,receipt,prior=plan)
                 return {'status':'current','family':verify_current(home,plan,('ipv4','ipv6'))}
             if plan and plan['state'] not in ('rolled_back','prepared'):
                 return visible(home,packet,plan)
@@ -667,6 +819,7 @@ def control(home,action,packet,worker_source,discovery,expected):
             args=plan['after_args']
             worker=Path(plan['worker'])
             owned_material(home,worker,args[6],args[8])
+            upgrade_idle(home,plan)
             arm_guard(home,plan,receipt)
             system(['/usr/bin/systemd-run','--user','--collect','--unit=rpn-backup-family-switch-'+expected,
                     '--property=Type=exec','--property=RuntimeMaxSec=100s','/usr/bin/python3','-I','-B',
@@ -706,6 +859,20 @@ def remote_result(action,packet,source,discovery,expected):
         return {'error':'family_operation_unconfirmed'}
 
 
+def maintenance_matches():
+    """Do not strand the next rotation on a Mac release that cannot verify this worker."""
+    import install_rotation_maintenance as install
+    try:
+        root=install.installed_entry().parents[1]
+        source=Path(__file__).resolve().parents[2]
+        names=('scripts/lib/backup_family_linux.py','scripts/lib/backup_linux_adoption.py',
+               '../remote-project-review/native/vps_transport_release.py',
+               '../remote-project-review/native/ssh_backup_runtime.py')
+        return all((root/name).read_bytes()==(source/name).read_bytes() for name in names)
+    except (OSError,ValueError,KeyError,RuntimeError):
+        return False
+
+
 def family_stage(directory,generation,action,*,expected=None,management=None):
     """Mac controller. A validated control socket is optional; backup transport
     is allowed here because the pending switch and rollback run on Linux itself.
@@ -714,11 +881,13 @@ def family_stage(directory,generation,action,*,expected=None,management=None):
     check(action in ACTIONS and (Path(directory),generation)==backup_release.current_candidate(),
           'family_candidate_changed')
     manifest,cfg,assets=backup_release.generator().doctor.load(Path(directory)/backup_release.MANIFEST,generation['manifest_sha256'])
-    worker=Path(__file__).read_bytes()
+    worker=backup_release.generator().linux_family_worker(Path(__file__).read_bytes(),assets['runtime'])
     packet={'registry_sha':generation['vps_registry_sha256'],'generation':generation['manifest_sha256'],
             'ipv4':cfg['endpoint'],'ssh_port':cfg['ssh_port'],'runtime_sha':digest(assets['runtime']),
             'vps_pin_sha':digest(assets['vps_known_hosts']),'worker_sha':digest(worker),
             'linux_host':manifest['identity']['linux_host'],'linux_user':manifest['identity']['linux_user']}
+    if action=='apply':
+        check(maintenance_matches(),'family_mac_maintenance_update_required')
     discovery={}
     if action=='prepare':
         from . import backup_family_source
@@ -745,10 +914,10 @@ def family_stage(directory,generation,action,*,expected=None,management=None):
             code=data['error']
             raise FamilyError(code if re.fullmatch(r'family_[a-z0-9_]{1,60}',code) else 'family_operation_unconfirmed')
         result=data['result']
-        check(isinstance(result,dict) and set(result) <= {'status','family','expected','deadline','guard_armed'}
+        check(isinstance(result,dict) and set(result) <= {'status','family','expected','deadline','guard_armed','idle'}
               and result.get('family') in (None,'ipv4','ipv6','unknown') and result['status'] in (
                   'prepared','unavailable','pending','switching','switched','confirmed','rolled_back','current',
-                  'rollback_pending','arming','legacy','previously_adopted','unchanged','verified') and
+                  'rollback_pending','arming','legacy','previously_adopted','unchanged','verified','predecessor_verified') and
               ('expected' not in result or re.fullmatch('[0-9a-f]{32}',result['expected'])) and
               ('guard_armed' not in result or result['guard_armed'] is True) and
               ('deadline' not in result or type(result['deadline']) is int),'family_result_invalid')

@@ -312,11 +312,11 @@ def run(action):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('install', 'pause', 'remove', 'run', 'status', 'flush-mail'))
+    parser.add_argument('action', choices=('install', 'upgrade-tunnel', 'pause', 'remove', 'run', 'status', 'flush-mail'))
     args = parser.parse_args()
     os.umask(0o077)
     require(sys.platform == 'darwin' and os.getuid() != 0)
-    if args.action in ('install', 'pause', 'remove'):
+    if args.action in ('install', 'upgrade-tunnel', 'pause', 'remove'):
         from install_rotation_maintenance import manage
         return manage(args.action)
     if args.action in ('run', 'flush-mail'):

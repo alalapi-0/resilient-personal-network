@@ -571,7 +571,8 @@ def _run(folder, generation, action, via_current_backup=False):
                   previous_pins=base64.b64encode(old_data['vps_known_hosts']).decode(),
                   linux_user=manifest['identity']['linux_user'], linux_host=manifest['identity']['linux_host'])
     source = Path(__file__).read_bytes()
-    companion = Path(__file__).with_name('backup_family_linux.py').read_bytes()
+    template = Path(__file__).with_name('backup_family_linux.py').read_bytes()
+    companion = backup_release.generator().linux_family_worker(template,data['runtime'])
     packet['family_worker_sha'] = sha(companion)
     launcher = ("import sys,json,types;s=sys.stdin.buffer;n=int(s.readline());"
                 "m=types.ModuleType('rpn_backup_family');sys.modules[m.__name__]=m;"
