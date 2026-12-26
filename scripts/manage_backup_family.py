@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 from functools import partial
+import inspect
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,115 @@ def latest(candidate):
         raise FamilyManagementError('FAMILY_REGISTRATION_CHANGED')
 
 
+def wait_for_close(ports, destination, seconds, channel):
+    """Listen only for the original loopback pairs. EOF, lost events and timeout are holds."""
+    import os
+    import select
+    import subprocess
+    import time
+
+    if (type(seconds) is not int or not 1 <= seconds <= 300 or not 1 <= len(ports) <= 8
+            or len(set(ports)) != len(ports)
+            or not all(type(p) is int and 0 < p < 65536 for p in [*ports, destination])):
+        raise ValueError()
+    pending = {'127.0.0.1:'+str(p) for p in ports}
+    args = ['/usr/bin/stdbuf','-oL','/usr/bin/ss','-E','-Hnt4','src','127.0.0.1',
+            'dst','127.0.0.1','dport','=',':'+str(destination),'(']
+    for i, port in enumerate(ports):
+        if i:
+            args.append('or')
+        args.extend(['sport','=',':'+str(port)])
+    deadline = time.monotonic()+seconds
+    with subprocess.Popen([*args,')'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            buf = b''
+            while pending:
+                left = deadline-time.monotonic()
+                if left <= 0:
+                    return False
+                ready = select.select([channel,proc.stdout], [], [], left)[0]
+                if not ready:
+                    return False
+                if channel in ready:
+                    raise ValueError()
+                part = os.read(proc.stdout.fileno(), 2048)
+                if not part or len(buf)+len(part) > 4096:
+                    raise ValueError()
+                buf += part
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    fields = line.decode('ascii').split()
+                    if (len(fields) != 5 or fields[3] not in pending
+                            or fields[4] != '127.0.0.1:'+str(destination)):
+                        raise ValueError()
+                    pending.remove(fields[3])
+            return not buf and time.monotonic() < deadline
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=3)
+
+
+def idle_gate(ns, packet, worker, seconds, channel):
+    """Keep the original proposal and process identity private to this management login."""
+    import os
+    from pathlib import Path
+    import re
+
+    home = ns['home_for_uid']()
+
+    def snapshot():
+        def read(verb):
+            reply = ns['remote_result'](verb,packet,worker,{},None)
+            if set(reply) != {'result'}:
+                raise ValueError()
+            return reply['result']
+
+        def identity():
+            args,pid,_ = ns['running'](home)
+            current = ns['ctl']('show', ns['UNIT'], '--value', '-p', 'InvocationID').stdout.strip()
+            child, = Path('/proc/%d/task/%d/children' % (pid,pid)).read_text().split()
+            if (not re.fullmatch(rb'[0-9a-f]{32}', current) or current == b'0'*32
+                    or not child.isdigit() or os.readlink('/proc/'+child+'/exe') != '/usr/bin/ssh'):
+                raise ValueError()
+            return args,pid,current,child
+
+        original = identity()
+        live = read('inspect-runtime')
+        proposal = read('status')
+        if (live.get('status') != 'predecessor_verified' or type(live.get('idle')) is not bool
+                or live.get('family') not in ('ipv4','ipv6') or proposal.get('status') != 'prepared'
+                or proposal.get('family') != live['family']
+                or not re.fullmatch('[a-f0-9]{32}', proposal.get('expected',''))
+                or identity() != original):
+            raise ValueError()
+        return (original,proposal['expected'],live['family']),live['idle']
+
+    initial, idle = snapshot()
+
+    def verify(verb, expected):
+        observed, available = snapshot()
+        if observed != initial or not available or (verb in ('prepared','apply') and expected != initial[1]):
+            raise ValueError()
+
+    if not idle:
+        (args,_,_,child),_,_ = initial
+        destination = ns['material'](home,packet,args)['local_port']
+        lines = ns['system'](['/usr/bin/ss','-Hntp']).stdout.decode().splitlines()
+        owned = [line.split() for line in lines if child in re.findall(r'"ssh",pid=(\d+),fd=',line)]
+        # The independently verified upstream SSH socket is not a forwarded session.
+        local = [r for r in owned if len(r) >= 5 and r[4] == '127.0.0.1:'+str(destination)
+                 and r[0] == 'ESTAB' and re.fullmatch(r'127\.0\.0\.1:[0-9]+', r[3])]
+        if not local or len(owned) != len(local)+1:
+            raise ValueError()
+        ports = [int(row[3].rsplit(':',1)[1]) for row in local]
+        if not wait_for_close(ports, destination, seconds, channel):
+            return 'timeout', None
+    verify('check',None)
+    return ('idle' if idle else 'released'), verify
+
+
 # Run the same pinned worker as family_stage, once in memory per maintenance
 # window. No listener, control socket, installation or command interpreter
 # survives this SSH session. The packet and allowed verbs cannot be replaced.
@@ -46,6 +156,17 @@ if (not unpack.eof or unpack.unused_data or len(worker)>262144
 namespace={'__name__':'family_deploy'}
 exec(compile(worker,'<rpn-family>','exec'),namespace)
 print('ready',flush=True)
+verify_window=None
+if 'wait_seconds' in globals():
+    if stream.readline(16)!=b'wait\\n':
+        raise ValueError()
+    try:
+        reason,verify_window=idle_gate(namespace,packet,worker,wait_seconds,stream)
+    except Exception:
+        reason='unconfirmed'
+    print(reason,flush=True)
+    if verify_window is None:
+        sys.exit(0)
 for sequence in range(1,65):
     row=stream.readline(8192)
     if not row:
@@ -53,7 +174,13 @@ for sequence in range(1,65):
     index,verb,discovery,expected=json.loads(row)
     if index!=sequence or verb not in permitted or not row.endswith(b'\\n'):
         raise ValueError()
+    if verify_window and (sequence==1 or verb in ('prepare','apply')):
+        verify_window(verb,expected)
     reply=namespace['remote_result'](verb,packet,worker,discovery,expected)
+    if verify_window and verb=='prepare' and 'result' in reply:
+        if reply['result'].get('status')!='prepared':
+            raise ValueError()
+        verify_window('prepared',reply['result'].get('expected'))
     print(json.dumps([sequence,reply]),flush=True)
 """
 
@@ -116,7 +243,7 @@ def close_channel(proc):
 
 
 @contextlib.contextmanager
-def management_channel(candidate,entry,*,inspect_only):
+def management_channel(candidate,entry,*,inspect_only,wait_seconds=None):
     """A single non-persistent, independently authenticated management login."""
     from lib import backup_family_linux as family, backup_family_source, patrol_transport
     from rotate_backup_ssh import IDENTITY, command
@@ -125,7 +252,13 @@ def management_channel(candidate,entry,*,inspect_only):
     compressed=zlib.compress(worker)
     allowed=('inspect-runtime','status') if inspect_only else family.ACTIONS
     route=patrol_transport.ssh_argv()
-    args=[*route,command(IDENTITY+'\npermitted='+repr(allowed)+'\n'+FRAME)]
+    gate=''
+    if wait_seconds is not None:
+        if type(wait_seconds) is not int or not 1 <= wait_seconds <= 300:
+            raise FamilyManagementError('FAMILY_WAIT_INVALID')
+        gate=(inspect.getsource(wait_for_close)+'\n'+inspect.getsource(idle_gate)
+              +'\nwait_seconds='+str(wait_seconds)+'\n')
+    args=[*route,command(IDENTITY+'\npermitted='+repr(allowed)+'\n'+gate+FRAME)]
     proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL,start_new_session=True)
     try:
@@ -138,6 +271,13 @@ def management_channel(candidate,entry,*,inspect_only):
         latest(candidate)
         if exchange(proc,family.dump([len(compressed),packet])+compressed,32,90)!=b'ready':
             raise FamilyManagementError('FAMILY_MANAGEMENT_LOAD')
+        if gate:
+            result=exchange(proc,b'wait\n',32,wait_seconds+90)
+            if result==b'timeout':
+                raise FamilyManagementError('FAMILY_IDLE_EVENT_TIMEOUT')
+            if result not in (b'idle', b'released'):
+                raise FamilyManagementError('FAMILY_IDLE_UNCONFIRMED')
+            latest(candidate)
         sequence=0
         usable=True
         reconciled=False
@@ -190,6 +330,8 @@ def management_channel(candidate,entry,*,inspect_only):
             usable=True
             return result
 
+        if gate:
+            send.idle_event=result.decode('ascii')
         yield send
     finally:
         if sys.exc_info()[0] is None:
@@ -519,11 +661,56 @@ def public_result(result):
     return out
 
 
+@contextlib.contextmanager
+def immediate_rotation_lock(root):
+    """Same lock as registry.locked. Existing maintenance packages only support blocking acquisition."""
+    import fcntl
+    import stat
+    path=registry.root_directory(root)/'.vps-registry.lock'
+    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        info=os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
+                and stat.S_IMODE(info.st_mode)==0o600 and info.st_nlink==1):
+            raise FamilyManagementError('FAMILY_LOCK_UNSAFE')
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise FamilyManagementError('FAMILY_ROTATION_BUSY') from None
+        if not os.path.samestat(info,path.lstat()):
+            raise FamilyManagementError('FAMILY_LOCK_CHANGED')
+        yield
+    finally:
+        os.close(fd)
+
+
+def when_idle(root, action, seconds, expected_sha):
+    """Wait without the rotation lock. Only the original guarded command can make changes."""
+    from rotate_backup_ssh import Entry
+    if action not in ('inspect-window','upgrade-tunnel'):
+        raise FamilyManagementError('FAMILY_ACTION')
+    candidate=backup_release.current_candidate()
+    if expected_sha is not None and candidate[1]['vps_registry_sha256'] != expected_sha:
+        raise FamilyManagementError('FAMILY_REGISTRATION_CHANGED')
+    entry=Entry(candidate)
+    inspect_only=action=='inspect-window'
+    with management_channel(candidate,entry,inspect_only=inspect_only,wait_seconds=seconds) as send:
+        with immediate_rotation_lock(root):
+            latest(candidate)
+            if inspect_only:
+                result=inspect_window(candidate,send)
+            else:
+                result=public_result(upgrade_tunnel(candidate,entry,send))
+            return dict(result,idle_event=send.idle_event)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('status', 'inspect-runtime', 'inspect-window', 'stage-tunnel', 'upgrade-tunnel', 'prepare', 'apply', 'verify', 'rollback'))
     parser.add_argument('--expected-sha256')
     parser.add_argument('--receipt')
+    parser.add_argument('--wait-idle',type=int,metavar='SECONDS',
+                        help='Wait once for existing forwarded connections to close (1 to 300 seconds).')
     parser.add_argument('--via-current-backup', action='store_true',
                         help='Use the already adopted strict backup SSH on this same VPS generation.')
     args = parser.parse_args()
@@ -532,6 +719,12 @@ def main():
         from rotate_backup_ssh import Entry
         root = registry.default_root() / 'backup-rotation'
         root.mkdir(mode=0o700, exist_ok=True)
+        if args.wait_idle is not None:
+            if args.via_current_backup or args.receipt is not None or not 1 <= args.wait_idle <= 300:
+                raise FamilyManagementError('FAMILY_WAIT_INVALID')
+            result=when_idle(root,args.action,args.wait_idle,args.expected_sha256)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         with registry.locked(root):
             candidate = backup_release.current_candidate()
             if args.expected_sha256 is not None or args.action not in ('inspect-runtime','inspect-window','stage-tunnel','upgrade-tunnel'):

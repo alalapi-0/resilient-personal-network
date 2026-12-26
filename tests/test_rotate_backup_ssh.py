@@ -2,11 +2,15 @@
 import json
 import contextlib
 import io
+import os
 from pathlib import Path
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -228,6 +232,180 @@ if sys.stdin.readline().strip() == 'commit ' + pin:
                 rotation.Entry.doctor(None)
 
 
+class IdleWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.live=dict(status='predecessor_verified',family='ipv6',idle=False)
+        self.proposal=dict(status='prepared',family='ipv6',expected='a'*32)
+        self.unit=Mock(stdout=b'b'*32+b'\n')
+        self.table=Mock(stdout=(b'ESTAB 0 0 [::1]:111 [::1]:123 users:(("ssh",pid=45,fd=2))\n'
+            b'ESTAB 0 0 127.0.0.1:321 127.0.0.1:123 users:(("ssh",pid=45,fd=3))\n'
+            b'ESTAB 0 0 127.0.0.1:567 127.0.0.1:123 users:(("ssh",pid=46,fd=2))\n'))
+        self.ns=dict(home_for_uid=lambda:Path('/fixture'), UNIT='fixture.service',
+            ctl=Mock(return_value=self.unit),running=Mock(return_value=(['fixture'],34,{})),
+            material=Mock(return_value=dict(local_port=123)),system=Mock(return_value=self.table),
+            remote_result=Mock(side_effect=lambda verb,*_:dict(result={
+                'status':self.proposal,'inspect-runtime':self.live}[verb].copy())))
+        stack=contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(Path,'read_text',return_value='45\n'))
+        stack.enter_context(patch.object(os,'readlink',return_value='/usr/bin/ssh'))
+        self.wait=stack.enter_context(patch.object(families,'wait_for_close',side_effect=self.close))
+
+    def close(self,*args):
+        self.live['idle']=True
+        return True
+
+    def gate(self):
+        return families.idle_gate(self.ns,{},b'worker',30,'stream')
+
+    def test_only_original_process_and_prepared_proposal(self):
+        event,verify=self.gate()
+        self.wait.assert_called_once_with([321],123,30,'stream')
+        self.assertEqual(event,'released')
+        verify('apply','a'*32)
+        with self.assertRaises(ValueError):
+            verify('apply','d'*32)
+        with self.assertRaises(ValueError):
+            verify('prepared','d'*32)
+        self.proposal['expected']='d'*32
+        with self.assertRaises(ValueError):
+            verify('apply','d'*32)
+        self.assertEqual({c.args[0] for c in self.ns['remote_result'].call_args_list},
+                         {'status','inspect-runtime'})
+
+    def test_late_connection_or_replaced_service_stops_dispatch(self):
+        self.live['idle']=True
+        event,verify=self.gate()
+        self.assertEqual(event,'idle')
+        self.wait.assert_not_called()
+        self.live['idle']=False
+        with self.assertRaises(ValueError):
+            verify('check',None)
+        self.live['idle']=True
+        self.unit.stdout=b'e'*32
+        with self.assertRaises(ValueError):
+            verify('prepare',None)
+
+    def test_missing_event_does_not_grant_a_check_or_an_action(self):
+        self.wait.side_effect=None
+        self.wait.return_value=False
+        self.assertEqual(self.gate(),('timeout',None))
+        self.assertEqual(self.ns['remote_result'].call_count,2)
+
+    def test_event_alone_is_insufficient(self):
+        self.wait.side_effect=None
+        self.wait.return_value=True
+        with self.assertRaises(ValueError):
+            self.gate()
+
+    def test_ambiguous_connection_and_inflight_transaction_never_wait(self):
+        self.table.stdout=self.table.stdout.replace(b'127.0.0.1:321',b'192.0.2.1:321')
+        with self.assertRaises(ValueError):
+            self.gate()
+        self.proposal['status']='pending'
+        with self.assertRaises(ValueError):
+            self.gate()
+        self.wait.assert_not_called()
+
+    def test_bounded_local_filter(self):
+        for bad in ([],[2,2],list(range(1,10)),[0],[65536],['4'],[True]):
+            with self.assertRaises(ValueError):
+                self.real_wait(bad,22,30,None)
+
+    real_wait=staticmethod(families.wait_for_close)
+
+
+class IdleDispatchTests(unittest.TestCase):
+    def setUp(self):
+        stack=contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root=Path(stack.enter_context(tempfile.TemporaryDirectory(dir=Path.home()))).resolve()
+        self.candidate=(self.root,dict(vps_registry_sha256='f'*64))
+        use=stack.enter_context
+        use(patch.object(families.backup_release,'current_candidate',return_value=self.candidate))
+        use(patch.object(rotation,'Entry'))
+        self.dispatch=use(patch.object(families,'upgrade_tunnel',return_value=dict(status='confirmed')))
+        self.inspect=use(patch.object(families,'inspect_window',return_value=dict(status='predecessor_verified')))
+        self.send=Mock(idle_event='released')
+        self.channel=use(patch.object(families,'management_channel',
+                                     return_value=contextlib.nullcontext(self.send)))
+
+    def test_rotation_lock_held_by_other_operation(self):
+        with families.registry.locked(self.root):
+            with self.assertRaisesRegex(families.FamilyManagementError,'ROTATION_BUSY'):
+                families.when_idle(self.root,'upgrade-tunnel',5,None)
+        self.dispatch.assert_not_called()
+        self.inspect.assert_not_called()
+
+    def test_wait_does_not_reserve_rotation_and_inspection_never_switches(self):
+        @contextlib.contextmanager
+        def wait(*args,**kwargs):
+            self.assertTrue(kwargs['inspect_only'])
+            self.assertEqual(kwargs['wait_seconds'],5)
+            with families.immediate_rotation_lock(self.root):
+                pass
+            yield self.send
+        self.channel.side_effect=wait
+        result=families.when_idle(self.root,'inspect-window',5,None)
+        self.assertEqual(result['idle_event'],'released')
+        self.inspect.assert_called_once_with(self.candidate,self.send)
+        self.dispatch.assert_not_called()
+
+    def test_change_during_wait_stops_upgrade(self):
+        with patch.object(families.backup_release,'current_candidate',
+                          side_effect=[self.candidate,(self.root,dict(vps_registry_sha256='b'*64))]):
+            with self.assertRaisesRegex(families.FamilyManagementError,'REGISTRATION_CHANGED'):
+                families.when_idle(self.root,'upgrade-tunnel',5,None)
+        self.dispatch.assert_not_called()
+
+    def test_only_explicit_upgrade_enters_old_handler_once(self):
+        for action in ('prepare','apply','rollback','stage-tunnel'):
+            with self.assertRaises(families.FamilyManagementError):
+                families.when_idle(self.root,action,5,None)
+        self.channel.assert_not_called()
+        self.assertEqual(families.when_idle(self.root,'upgrade-tunnel',5,'f'*64),
+                         dict(status='confirmed',idle_event='released'))
+        self.dispatch.assert_called_once()
+        self.inspect.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform=='linux' and os.environ.get('RPN_TEST_IDLE_EVENT')=='1',
+                     'optional Linux loopback close events')
+class LoopbackEvents(unittest.TestCase):
+    def test_matching_events_and_ssh_eof(self):
+        self.assertNotEqual(os.geteuid(),0)
+        with contextlib.ExitStack() as stack:
+            server=stack.enter_context(socket.socket())
+            server.bind(('127.0.0.1',0))
+            server.settimeout(3)
+            server.listen(4)
+            origin,other=map(stack.enter_context,socket.socketpair())
+            channels=[]
+            for _ in range(3):
+                client=stack.enter_context(socket.create_connection(server.getsockname(),timeout=3))
+                peer=stack.enter_context(server.accept()[0])
+                channels.append((peer,client))
+            ports=[c.getsockname()[1] for p,c in channels[1:]]
+            destination=server.getsockname()[1]
+            def release():
+                for peer,client in channels:
+                    time.sleep(.35)
+                    peer.shutdown(socket.SHUT_WR)
+                    client.recv(1)
+                    client.close()
+                    peer.close()
+            thread=threading.Thread(target=release)
+            thread.start()
+            try:
+                self.assertTrue(families.wait_for_close(ports,destination,5,origin))
+            finally:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            other.close()
+            with self.assertRaises(ValueError):
+                families.wait_for_close(ports,destination,5,origin)
+
+
 class ManagementSessionTests(unittest.TestCase):
     """Exercise actual framed pipes. Never start SSH or use a real registry."""
     def setUp(self):
@@ -257,6 +435,27 @@ class ManagementSessionTests(unittest.TestCase):
 
     def open(self,inspection=True):
         return families.management_channel(self.candidate,self.entry,inspect_only=inspection)
+
+    def test_idle_handshake_keeps_inspection_readonly(self):
+        def idle_gate(ns,packet,worker,seconds,stream):
+            assert seconds==45
+            return 'released',lambda *args:None
+        import textwrap
+        source=textwrap.dedent(families.inspect.getsource(idle_gate))
+        wait=families.inspect.getsource(families.wait_for_close)
+        with patch.object(families.inspect,'getsource',side_effect=[wait,source]), \
+                families.management_channel(self.candidate,self.entry,inspect_only=True,wait_seconds=45) as send:
+            self.assertEqual(send.idle_event,'released')
+            self.assertEqual(send(*self.candidate,'status')['status'],'prepared')
+            with self.assertRaises(families.FamilyManagementError):
+                send(*self.candidate,'apply')
+
+    def test_unconfirmed_initial_snapshot_leaves_worker_readonly(self):
+        # Missing the native leader identity. The real serialized helper must fail closed.
+        with self.assertRaisesRegex(families.FamilyManagementError,'FAMILY_IDLE_UNCONFIRMED'):
+            with families.management_channel(self.candidate,self.entry,inspect_only=False,wait_seconds=2):
+                self.fail('unexpected window')
+        self.one_shot.assert_not_called()
 
     def test_same_process_and_one_source_for_two_reads(self):
         with self.open() as send:
