@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import socket
 import stat
 import subprocess
@@ -305,10 +304,7 @@ def install_server(root,folder,gen):
 
 def home_worker(mesh, cmd, contents, timeout=140):
     import stage_home_linux_node as stage
-    source=(SCRIPTS/'adopt_home_linux_node.py').read_bytes()
-    prog,adopt=stage.packet_sources(source)
-    worker=shlex.join(['/usr/bin/python3','-I','-B','-c',prog,'--worker',*cmd])
-    return json.loads(setup.capture(mesh+[worker],json.dumps(dict(contents,adopt=adopt)).encode(),timeout))
+    return stage.exchange(mesh,cmd,contents,timeout)
 
 
 def home_stage(path, management_first=False, attempt=0, *, retain=None):
@@ -375,10 +371,8 @@ def launch_time(progress):
     return issued
 
 
-def dispatch(root,folder,receipt,progress,mesh):
+def session_only(progress):
     txn=progress['home_txn']
-    invocation=progress['home_invocation']
-    need(launch_time(progress) is None)
     preparation=progress.get('home_preparation')
     if preparation is not None:
         # Never fall back to the session-only activation path. A lost owner
@@ -390,6 +384,13 @@ def dispatch(root,folder,receipt,progress,mesh):
         if preparation.get('state')=='verified':
             raise BootActivationRequired()
         raise BootReceiptUnconfirmed()
+
+
+def dispatch(root,folder,receipt,progress,mesh):
+    txn=progress['home_txn']
+    invocation=progress['home_invocation']
+    need(launch_time(progress) is None)
+    session_only(progress)
     owner_clear(mesh)
     runtime=None
     if 'home_routes' in progress:
@@ -421,36 +422,76 @@ def dispatch(root,folder,receipt,progress,mesh):
 
 def home_apply(root,folder,receipt,progress):
     from finish_home_linux_node import read_status
+    from stage_home_linux_node import LinkInterrupted
     txn=progress['home_txn']
     need(re.fullmatch('[a-f0-9]{64}',txn))
     deadline=time.monotonic()+300
     mesh=patrol_transport.ssh_argv()
-    state=read_status(mesh,txn,'',0)
-    issued=None
+    interruptions=0
+
+    def observe(previous='',seconds=0):
+        # Share the original lock, deadline and retry budget across every read.
+        nonlocal interruptions
+        while deadline-time.monotonic()>=seconds+25:
+            try:
+                return read_status(mesh,txn,previous,seconds)
+            except (LinkInterrupted,subprocess.TimeoutExpired):
+                interruptions+=1
+                if interruptions>2:break
+                time.sleep(interruptions)
+        raise Pending()
+
+    state=observe()
+    # A reply in the user's stage cannot replace the separate authorization
+    # needed for a prepared boot profile, even when already marked confirmed.
+    session_only(progress)
+    claim=progress.get('home_confirmation')
     if state=='pending':
+        if claim is not None:raise ActivationUnconfirmed()
         issued=launch_time(progress)
         if issued is None:
             issued=dispatch(root,folder,receipt,progress,mesh)
-            state=read_status(mesh,txn,'',0)
-        elif not 0<=time.time()-issued<330:
-            raise ActivationUnconfirmed()
-    # The independent guard restores after five minutes. A missing unit or
-    # an unchanged invocation alone never proves that restoration succeeded.
-    confirmed=None
+            progress=dict(progress,home_launch=launch_record(progress['generation'],txn,
+                                                            progress['home_invocation'],issued))
+            state=observe()
+
+    # Linux can fall back before it publishes a challenge. After publishing
+    # one, it either accepts that family or restores. No second send is safe.
     while True:
-        if state.startswith('confirmed-'):return
-        if state=='restored':raise RolledBack()
-        remaining=int(deadline-time.monotonic())
-        if remaining<32:raise Pending()
-        if state.startswith('awaiting-') and confirmed!=state:
+        if claim is not None:
+            if (not isinstance(claim,dict) or claim.get('family') not in ('ipv4','ipv6')
+                    or claim!=dict(launch=progress.get('home_launch'),family=claim['family'])
+                    or launch_time(progress) is None
+                    or state not in ('restored','awaiting-'+claim['family'],'confirmed-'+claim['family'])):
+                raise ActivationUnconfirmed()
+        if state.startswith('confirmed-') or state=='restored':
+            if 'home_launch' in progress and launch_time(progress) is None:raise ActivationUnconfirmed()
+            if state=='restored':raise RolledBack()
+            return
+        issued=launch_time(progress)
+        if issued is None or not 0<=time.time()-issued<330:raise ActivationUnconfirmed()
+        if state.startswith('awaiting-') and claim is None:
+            if deadline-time.monotonic()<65:raise Pending()
             owner_clear(mesh)
-            result=home_worker(patrol_transport.verified_backup_argv(),['confirm',txn],{},min(50,remaining))
+            backup=patrol_transport.verified_backup_argv()
+            need(current(root)==receipt and read(folder,'progress.json')==progress)
+            if deadline-time.monotonic()<32:raise Pending()
+            claim=dict(launch=progress['home_launch'],family=state.split('-')[1])
+            progress=dict(progress,home_confirmation=claim)
+            # Persist before a possibly irreversible send. On a lost reply or
+            # restart only observe this transaction, never resend or re-sign.
+            store(folder,'progress.json',progress)
+            need(read(folder,'progress.json')==progress and current(root)==receipt)
+            remaining=int(deadline-time.monotonic())-25
+            if remaining<1:raise Pending()
+            try:
+                result=home_worker(backup,['confirm',txn],{},min(50,remaining))
+            except (LinkInterrupted,subprocess.TimeoutExpired):
+                state=observe()
+                continue
             need(result.get('generation')==txn and result.get('external_check')=='passed'
                  and result.get('confirmation')=='delivered')
-            confirmed=state
-        if state=='pending' and (issued is None or not 0<=time.time()-issued<330):
-            raise ActivationUnconfirmed()
-        state=read_status(mesh,txn,state,5)
+        state=observe(state,5)
 
 
 def home_patrol(txn,previous=None):
@@ -533,8 +574,9 @@ def step(root,folder,receipt,state):
         except RolledBack:
             attempt=state.get('attempt',0)+1
             need(attempt<=3)
-            return dict(state,stage='home_stage',attempt=attempt,home_launch=None,home_routes=None,home_preparation=None)
-        extra['home_launch']=None
+            return dict(state,stage='home_stage',attempt=attempt,home_launch=None,home_confirmation=None,
+                        home_routes=None,home_preparation=None)
+        extra.update(home_launch=None,home_confirmation=None)
     elif stage=='home_patrol':
         home_patrol(state['home_txn'],state['previous_egress_sha256'] if state['management_first'] else None)
     elif stage=='mac':

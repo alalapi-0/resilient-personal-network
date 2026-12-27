@@ -21,15 +21,33 @@ def packet_sources(adopt):
     return program, base64.b64encode(adopt).decode()
 
 
+class LinkInterrupted(RuntimeError):
+    """A management connection dropped without returning a worker reply."""
+
+
+def check_connection(result):
+    # ssh also exits 255 on authentication and trust errors. Never classify
+    # those, an application error, or a partial receipt as a retryable read.
+    if result.returncode==255 and not result.stdout:
+        lines=result.stderr.lower().splitlines()
+        if lines and any(reason in lines[-1] for reason in (
+                b'broken pipe', b'connection reset by peer', b'connection timed out')):
+            raise LinkInterrupted('HOME_CONNECTION_INTERRUPTED')
+
+
 def hidden_remote(data, args=('stage',)):
     from lib import patrol_transport
-    from pathlib import Path
+    return exchange(patrol_transport.verified_backup_argv(),args,data,145)
+
+
+def exchange(ssh,args,data,timeout):
     code, adopt = packet_sources(Path(__file__).with_name('adopt_home_linux_node.py').read_bytes())
     command=shlex.join(['/usr/bin/python3','-I','-B','-c',code,'--worker',*args])
-    result=subprocess.run(patrol_transport.verified_backup_argv()+[command],
-                          input=json.dumps(dict(data,adopt=adopt)).encode(),
-                          capture_output=True,timeout=145)
-    if result.returncode:
+    result=subprocess.run(ssh+[command], input=json.dumps(dict(data,adopt=adopt)).encode(),
+                          capture_output=True,timeout=timeout,
+                          env=dict(os.environ,SSH_ASKPASS_REQUIRE='never'),start_new_session=True)
+    check_connection(result)
+    if result.returncode or len(result.stdout)>1024*1024:
         safe=result.stderr.decode(errors='ignore').splitlines()
         reason=next((s for s in reversed(safe) if re.fullmatch('HOME_[A-Z_]{1,70}',s)), 'HOME_STAGE_FAILED')
         raise RuntimeError(reason)

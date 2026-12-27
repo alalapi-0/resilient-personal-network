@@ -9,7 +9,7 @@ import sys
 import time
 
 from lib.patrol_transport import verified_backup_argv
-from stage_home_linux_node import hidden_remote
+from stage_home_linux_node import LinkInterrupted, check_connection, hidden_remote
 
 
 def read_status(ssh, generation, previous, seconds):
@@ -58,6 +58,7 @@ while True:
 """
     cmd = shlex.join(['/usr/bin/python3', '-I', '-B', '-c', program, generation, previous, str(seconds)])
     result = subprocess.run(ssh + [cmd], stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds + 25)
+    check_connection(result)
     state = result.stdout.decode().strip()
     if result.returncode or state not in {'pending', 'awaiting-ipv4', 'awaiting-ipv6',
                                            'confirmed-ipv4', 'confirmed-ipv6', 'restored'}:
@@ -76,20 +77,31 @@ def finish(generation):
         subprocess.run(interactive + [f'exec "$HOME/.local/state/rpn-home-node/{generation}/activate.sh"'],
                        check=True)
     deadline = time.monotonic() + 330
-    acknowledged = False
+    attempted = None
+    interruptions = 0
     while time.monotonic() < deadline:
         if state.startswith('confirmed-'):
+            if attempted and state[-4:] != attempted[-4:]:
+                raise RuntimeError('回执地址族与原确认不符。')
             print('家庭 Linux 生产切换和管理回程已确认，当前代理入口为 IPv' + state[-1])
             return
         if state == 'restored':
             raise RuntimeError('切换事务已恢复旧登记。')
         try:
-            if state.startswith('awaiting-') and not acknowledged:
+            if attempted and state != attempted:
+                raise RuntimeError('原确认与当前状态不符，已保留原事务。')
+            if state.startswith('awaiting-') and not attempted:
+                attempted = state
                 reply = hidden_remote({}, ('confirm', generation))
-                acknowledged = reply.get('confirmation') == 'delivered'
-            state = read_status(ssh, generation, state, 3 if not acknowledged else 8)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            time.sleep(2)
+                if (reply.get('generation') != generation or reply.get('external_check') != 'passed'
+                        or reply.get('confirmation') != 'delivered'):
+                    raise RuntimeError('原确认回执未通过核对。')
+            state = read_status(ssh, generation, state, 3 if not attempted else 8)
+        except (LinkInterrupted, subprocess.TimeoutExpired):
+            interruptions += 1
+            if interruptions > 2:
+                break
+            time.sleep(interruptions)
     raise RuntimeError('管理回程未完成验收，需检查家庭 Linux 的切换和回退结果。')
 
 

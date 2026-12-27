@@ -334,8 +334,10 @@ class DispatchRecoveryTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             d.advance(self.root)
         self.assertEqual(d.launch_time(self.read()),self.issued)
-        self.status.side_effect=['pending',subprocess.TimeoutExpired('fixture',25)]
-        self.assertEqual(d.advance(self.root)['status'],'pending')
+        self.status.side_effect=['pending']+[subprocess.TimeoutExpired('fixture',25)]*3
+        with patch.object(d.time,'sleep') as sleep:
+            self.assertEqual(d.advance(self.root)['status'],'pending')
+        self.assertEqual([item.args for item in sleep.call_args_list],[(1,),(2,)])
         self.status.side_effect=None
         with patch.object(d.time,'time',return_value=self.issued+331):
             report=d.advance(self.root)
@@ -400,11 +402,84 @@ class DispatchRecoveryTests(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_mismatched_confirmation_cannot_conclude_a_transaction(self):
+        self.record_launch()
         self.status.return_value='awaiting-ipv4'
         self.confirm.return_value['generation']='f'*64
         self.assertEqual(d.advance(self.root)['status'],'blocked')
+        self.confirm.assert_called_once()
         self.assertEqual(self.read()['stage'],'home_apply')
         self.launch.assert_not_called()
+
+    def record_launch(self):
+        record=d.launch_record(self.gen,self.txn,self.invocation,self.issued)
+        d.store(self.folder,'progress.json',dict(self.read(),home_launch=record))
+
+    def test_read_interrupted_after_launch_and_confirmation_lost(self):
+        from stage_home_linux_node import LinkInterrupted
+        self.launch.side_effect=None
+        self.status.side_effect=['pending',LinkInterrupted(),'awaiting-ipv6',
+                                 'awaiting-ipv6',subprocess.TimeoutExpired('fixture',25),'confirmed-ipv6']
+        def lost(*args):
+            state=self.read()
+            self.assertEqual(state['home_confirmation'],dict(launch=state['home_launch'],family='ipv6'))
+            self.assertEqual(d.advance(self.root)['stage'],'running')
+            raise LinkInterrupted()
+        self.confirm.side_effect=lost
+        with patch.object(d.time,'sleep') as sleep:
+            self.assertEqual(d.advance(self.root)['stage'],'home_patrol')
+        self.assertEqual([c.args for c in sleep.call_args_list],[(1,),(2,)])
+        for fn in (self.sign,self.launch,self.confirm):fn.assert_called_once()
+        self.assertIsNone(self.read()['home_confirmation'])
+
+    def test_restart_after_confirmation_only_checks_the_original_family(self):
+        self.record_launch()
+        self.status.return_value='awaiting-ipv4'
+        self.confirm.side_effect=SystemExit
+        with self.assertRaises(SystemExit):d.advance(self.root)
+        original=self.read()
+        for state in ('pending','awaiting-ipv6','confirmed-ipv6'):
+            self.status.return_value=state
+            self.assertEqual(d.advance(self.root)['reason'],'home_activation_unconfirmed')
+            self.assertEqual(self.read(),original)
+        self.status.side_effect=['awaiting-ipv4','confirmed-ipv4']
+        self.assertEqual(d.advance(self.root)['stage'],'home_patrol')
+        self.confirm.assert_called_once()
+        self.sign.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_confirmation_timeout_then_restore_releases_only_after_positive_receipt(self):
+        self.record_launch()
+        self.status.side_effect=['awaiting-ipv4','awaiting-ipv4','restored']
+        self.confirm.side_effect=subprocess.TimeoutExpired('fixture',50)
+        self.assertEqual(d.advance(self.root)['stage'],'home_stage')
+        self.assertIsNone(self.read()['home_confirmation'])
+        self.confirm.assert_called_once()
+        self.launch.assert_not_called()
+
+    def test_unissued_or_unprepared_claim_cannot_acknowledge_or_promote(self):
+        saved=self.read()
+        for prep,reason in [(None,'home_activation_unconfirmed'),('claimed','home_boot_receipt_unconfirmed'),
+                            ('verified','home_boot_activation_required'),('unclaimed','home_boot_preparation_required')]:
+            marker=dict(transaction=self.txn,state=prep) if prep else None
+            d.store(self.folder,'progress.json',dict(saved,home_preparation=marker))
+            for state in ('awaiting-ipv4','confirmed-ipv4'):
+                self.status.return_value=state
+                self.assertEqual(d.advance(self.root)['reason'],reason)
+        self.confirm.assert_not_called()
+        self.sign.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_authentication_failure_or_exhausted_deadline_never_retries_a_write(self):
+        self.status.side_effect=RuntimeError('rejected')
+        self.assertEqual(d.advance(self.root)['status'],'blocked')
+        self.status.assert_called_once()
+        self.status.side_effect=subprocess.TimeoutExpired('fixture',25)
+        with patch.object(d.time,'sleep'),patch.object(d.time,'monotonic',side_effect=[0,1,280]):
+            self.assertEqual(d.advance(self.root)['status'],'pending')
+        self.assertEqual(self.status.call_count,2)
+        self.sign.assert_not_called()
+        self.launch.assert_not_called()
+        self.confirm.assert_not_called()
 
     def test_unknown_or_old_reason_kept_out_of_owner_status(self):
         import rotation_maintenance as maintenance
@@ -448,6 +523,36 @@ class HomeReplyTests(unittest.TestCase):
             return run(args,**kwargs)
         with patch.object(finish.subprocess,'run',side_effect=local):
             return finish.read_status(['fixture'],self.txn,'',0)
+
+    def test_only_connection_loss_without_payload_can_be_reobserved(self):
+        import stage_home_linux_node as stage
+        import finish_home_linux_node as finish
+        for code,body,stderr,problem in [
+            (255,b'',b'client_loop: send disconnect: Broken pipe',stage.LinkInterrupted),
+            (255,b'',b'Connection reset by peer',stage.LinkInterrupted),
+            (255,b'',b'Host key verification failed.',RuntimeError),
+            (255,b'',b'Permission denied (publickey).',RuntimeError),
+            (255,b'partial',b'broken pipe',RuntimeError),
+            (1,b'',b'Connection reset by peer',RuntimeError)]:
+            result=subprocess.CompletedProcess([],code,stdout=body,stderr=stderr)
+            with patch.object(subprocess,'run',return_value=result):
+                for action in (lambda: finish.read_status(['fixture'],self.txn,'',0),
+                               lambda: d.home_worker(['fixture'],['confirm',self.txn],{})):
+                    with self.assertRaises(RuntimeError) as err:action()
+                    self.assertIs(type(err.exception),problem)
+
+    def test_foreground_confirmation_also_observes_instead_of_resending(self):
+        import finish_home_linux_node as finish
+        for family in ('ipv4','ipv6'):
+            with patch.object(finish,'verified_backup_argv',return_value=['fixture']), \
+                    patch.object(finish,'hidden_remote',side_effect=finish.LinkInterrupted()) as send, \
+                    patch.object(finish,'read_status',side_effect=['awaiting-ipv4','awaiting-ipv4','confirmed-'+family]), \
+                    patch.object(finish.time,'sleep'),patch('builtins.print'):
+                if family=='ipv4':
+                    finish.finish(self.txn)
+                else:
+                    with self.assertRaises(RuntimeError):finish.finish(self.txn)
+                send.assert_called_once()
 
     def test_remote_receipt_requires_protected_files_and_the_exact_plan(self):
         self.assertEqual(self.read(),'pending')
