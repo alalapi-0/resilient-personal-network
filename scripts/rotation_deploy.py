@@ -40,6 +40,14 @@ class BootPreparationRequired(Blocked):
     """This activation helper cannot prepare a replacement's sealed profiles."""
 
 
+class BootReceiptUnconfirmed(Blocked):
+    """The owner preparation may have been sent. Only check its exact receipt."""
+
+
+class BootActivationRequired(Blocked):
+    """The prepared boot profiles do not grant activation authority."""
+
+
 class HomeHelperChanged(Blocked):
     """The privileged entry point differs from this reviewed release."""
 
@@ -50,6 +58,8 @@ class ActivationUnconfirmed(Blocked):
 
 FAILURE_REASONS={
     BootPreparationRequired:'home_boot_preparation_required',
+    BootReceiptUnconfirmed:'home_boot_receipt_unconfirmed',
+    BootActivationRequired:'home_boot_activation_required',
     HomeHelperChanged:'home_helper_changed',
     ActivationUnconfirmed:'home_activation_unconfirmed',
 }
@@ -369,6 +379,17 @@ def dispatch(root,folder,receipt,progress,mesh):
     txn=progress['home_txn']
     invocation=progress['home_invocation']
     need(launch_time(progress) is None)
+    preparation=progress.get('home_preparation')
+    if preparation is not None:
+        # Never fall back to the session-only activation path. A lost owner
+        # receipt must not be converted to a new launch after runtime drift.
+        if (not isinstance(preparation,dict) or preparation.get('transaction')!=txn):
+            raise BootReceiptUnconfirmed()
+        if preparation.get('state')=='unclaimed':
+            raise BootPreparationRequired()
+        if preparation.get('state')=='verified':
+            raise BootActivationRequired()
+        raise BootReceiptUnconfirmed()
     owner_clear(mesh)
     runtime=None
     if 'home_routes' in progress:
@@ -501,6 +522,10 @@ def step(root,folder,receipt,state):
                        retain=lambda record:extra.update(home_routes=record))
         details=service_state(patrol_transport.ssh_argv(),txn)
         need(details['inactive'] and txn!=state.get('home_txn'))
+        if 'home_routes' in extra:
+            from rotation_home_probe import BOOT_BUILDS
+            if extra['home_routes']['runtime'] in BOOT_BUILDS.values():
+                extra['home_preparation']=dict(state='unclaimed',order=gen,transaction=txn)
         extra.update(home_txn=txn,home_staged_at=int(time.time()),home_invocation=details['invocation'],
                      home_launch=launch_record(gen,txn,details['invocation']))
     elif stage=='home_apply':
@@ -508,7 +533,7 @@ def step(root,folder,receipt,state):
         except RolledBack:
             attempt=state.get('attempt',0)+1
             need(attempt<=3)
-            return dict(state,stage='home_stage',attempt=attempt,home_launch=None,home_routes=None)
+            return dict(state,stage='home_stage',attempt=attempt,home_launch=None,home_routes=None,home_preparation=None)
         extra['home_launch']=None
     elif stage=='home_patrol':
         home_patrol(state['home_txn'],state['previous_egress_sha256'] if state['management_first'] else None)
@@ -548,7 +573,17 @@ def step(root,folder,receipt,state):
     return dict(state,stage=STAGES[STAGES.index(stage)+1],**extra)
 
 
+def prepare_home(root,expected_generation,peer):
+    """The enrolled owner program may prepare one existing order, never advance or purchase."""
+    need(peer is not None and isinstance(expected_generation,str) and re.fullmatch('[a-f0-9]{64}',expected_generation))
+    return _locked_order(root,expected_generation,peer)
+
+
 def advance(root, expected_generation=None):
+    return _locked_order(root,expected_generation,None)
+
+
+def _locked_order(root,expected_generation,peer):
     receipt=current(root)
     gen=trust.generation(receipt['order_tag'])
     need(expected_generation is None or expected_generation==gen)
@@ -568,6 +603,10 @@ def advance(root, expected_generation=None):
         need(state.get('generation')==gen and stage in STAGES)
         try:
             need(current(root)==receipt)
+            if peer is not None:
+                from rotation_boot_session import reconcile
+                need(stage=='home_apply')
+                return reconcile(sys.modules[__name__],root,path,receipt,state,peer)
             new=step(root,path,receipt,state)
             need(current(root)==receipt)
             if new!=state:store(path,'progress.json',new)

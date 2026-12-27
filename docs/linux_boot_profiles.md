@@ -74,6 +74,18 @@ PYTHONPATH=tests python3 -B -m unittest test_linux_boot_credential test_linux_bo
 
 这一函数不提供命令行、提权、调度或切换入口。现役切换助手的签名不能授权准备。独立受信调用端尚未采用前，购前和签发前的 `home_boot_preparation_required` 继续生效。准备新配置时仍需已解锁的原会话，开机读取与换机准备分别验收。
 
+## 常驻维护怎样接续原订单
+
+Mac 的只读入口 `python3 -IB scripts/rotation_boot_session.py --inspect` 通过登记的管理回程，在发布锁内核对已确认的地址族、用户端发布文件和服务实例。输出的 `management_verified` 仅代表管理回程与本次读取相符。系统密文、切换和重启结果须另验。换机中管理回程可能先更新，程序按原订单分别比对两个来源，不能用新 SSH 地址代替旧代理登记。
+
+常驻程序经独立授权后可调用 `prepare_home`。它只办理已存在订单的准备步骤，与原协调器共用同一把锁。系统端 `system_exchange` 还要独立核实当前设备、服务、原安装备份、维护授权及空闲状态。双方均不从订单读取程序路径。没有获准的调用端时保持下列状态，不调用旧切换助手。
+
+| 协调器状态 | 接续动作 |
+| --- | --- |
+| `home_boot_preparation_required` | 仅新建且尚未认领的准备步骤可以按原单发起。发出前先写入认领记录。没有此记录的旧订单保留原限制。 |
+| `home_boot_receipt_unconfirmed` | 可能已送达。以同一事务只读核对原回执，无法核实时保留现场。 |
+| `home_boot_activation_required` | 准备完成。由另行授权且兼容的切换程序处理，继续保留当前服务。 |
+
 ## 在同一维护窗口安装和回退
 
 候选 [install_reviewed](../scripts/prepare_linux_boot.py) 由已授权的系统维护程序调用。沿用上面的受信输入，首次安装只接受原登记对应的 `expected['previous']`。适配后的预期摘要由调用方事先核对。安装不接受换机计划，不更改登记、服务或登录设置。命令行不提供提权安装。
