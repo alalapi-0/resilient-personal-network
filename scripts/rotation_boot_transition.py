@@ -104,6 +104,16 @@ def transaction_lock(parent, publisher):
         check()
 
 
+def references(request):
+    """One identity for the current authority and one for the immutable receipt."""
+    import hashlib
+    def encoded(item):
+        return (json.dumps(item,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n').encode()
+    stable=encoded({k:v for k,v in request.items() if k!='invocation'})
+    return (hashlib.sha256(b'rpn.boot-rotation.v1\n'+encoded(request)).hexdigest(),
+            hashlib.sha256(b'rpn.boot-receipt.v1\n'+stable).hexdigest())
+
+
 def system_step(request, action, *, installer, adoption, builder, publisher, probe,
                 original, authorize):
     """Prepare once, or independently verify all three sealed files before launch.
@@ -122,7 +132,7 @@ def system_step(request, action, *, installer, adoption, builder, publisher, pro
     # Freeze the caller's values. A change of window requires a new decision.
     encoded=adoption.encode(request)
     request=json.loads(encoded)
-    scope=adoption.sha(b'rpn.boot-rotation.v1\n'+encoded)
+    scope,binding=references(request)
     routes=request['routes']
     checked_routes(routes,routes['transaction'],routes['source'])
     txn=routes['transaction']
@@ -142,8 +152,6 @@ def system_step(request, action, *, installer, adoption, builder, publisher, pro
     expected={k:routes[k]['adapted'] for k in FAMILIES}
     # Reusing an immutable preparation is distinct from authorizing this invocation.
     # Never derive the authority callback's scope from the stable receipt.
-    stable=adapter.canonical({k:v for k,v in request.items() if k!='invocation'})
-    binding=adapter.sha(b'rpn.boot-receipt.v1\n'+stable)
     receipt=adapter.canonical(dict(schema='rpn.boot-rotation.v1',scope=binding,routes=routes))
     parent=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
     try:

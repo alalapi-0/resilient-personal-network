@@ -26,7 +26,8 @@ CLOUD_STATES = {
     'enrollment_required',
 }
 PREFLIGHT_REASONS = ('home_boot_preparation_required', 'home_helper_changed')
-APPLY_REASONS = PREFLIGHT_REASONS + ('home_activation_unconfirmed',)
+APPLY_REASONS = PREFLIGHT_REASONS + ('home_activation_unconfirmed', 'home_boot_receipt_unconfirmed',
+                                     'home_boot_activation_required')
 DEPLOY_STAGES = {
     'boot_trust', 'server', 'home_test', 'home_stage', 'home_apply', 'home_patrol',
     'mac', 'management', 'mac_patrol', 'home_evidence', 'device_exports', 'ready',

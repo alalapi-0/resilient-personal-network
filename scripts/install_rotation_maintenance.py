@@ -30,7 +30,7 @@ REQUIRED = ('scripts/rotation_maintenance.py', 'scripts/rotation_home_probe.py',
             'scripts/rotation_home_heartbeat_deploy.py',
             'scripts/lib/backup_family_linux.py', 'scripts/lib/secure_client.py')
 SOURCE_SCRIPTS = {
-    'install_rotation_maintenance', 'vultr_candidate', 'check_home_candidate', 'check_secure_node',
+    'install_rotation_maintenance', 'maintain_linux_boot', 'vultr_candidate', 'check_home_candidate', 'check_secure_node',
     'export_candidate_shadowrocket', 'stage_home_linux_node', 'adopt_home_linux_node',
     'finish_home_linux_node', 'refresh_home_patrol', 'activate_linux_node', 'switch_new_vps_backend',
     'harden_new_vps', 'register_vps', 'adopt_backup_ssh_account', 'rotate_backup_ssh',
