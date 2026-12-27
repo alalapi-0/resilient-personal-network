@@ -135,6 +135,44 @@ class Rotation(unittest.TestCase):
             observed.assert_called_once()
 
     def test_second_rotation_uses_confirmed_family_after_restart(self):
+        self.two_rotations()
+
+    @unittest.skipUnless(os.environ.get('RPN_BOOT_FIXTURE')=='1','explicit Linux user TPM exercise only')
+    def test_two_rotations_with_user_tpm(self):
+        import subprocess
+        import sys
+        import time
+        self.assertEqual(sys.platform,'linux')
+        self.assertTrue(os.getuid()==os.geteuid()!=0)
+        f=self.fixture
+        a=self.a
+        fake_run=a.run
+        def user_command(args,*,data,timeout):
+            self.assertTrue(os.getuid()==os.geteuid()!=0)
+            self.assertEqual(args[:2],['/usr/bin/systemd-creds','--no-ask-password'])
+            self.assertRegex(args[2],r'^--name=rpn-[0-9a-f]{64}$')
+            self.assertIn(args[3:],(['--with-key=host+tpm2','encrypt','-','-'],['decrypt','-','-']))
+            return subprocess.run(args[:1]+['--user']+args[1:],input=data,capture_output=True,timeout=timeout)
+        def codec(action,reg,data,*,deadline):
+            self.assertEqual(reg['username'],'fixture')
+            proc=user_command(a.boot_command(action,reg),data=data,timeout=a.boot_timeout(12,deadline))
+            self.assertEqual(proc.returncode,0)
+            self.assertTrue(0<len(proc.stdout)<=a.BOOT_LIMIT)
+            return proc.stdout
+        def run(args,*,data=None,env=None,timeout):
+            if args[0]=='/usr/bin/systemd-creds':
+                return user_command(args,data=data,timeout=timeout)
+            return fake_run(args,data=data,env=env,timeout=timeout)
+        a.boot_codec=codec
+        a.run=run
+        # Replace the synthetic seed in the temporary vault only. Neither the
+        # system credential store nor the login keyring is used by this test.
+        current=f.path('previous')
+        self.assertEqual(current.parent,Path(f.directory.name).resolve())
+        current.write_bytes(codec('encrypt',*f.items['previous'],deadline=time.monotonic()+20))
+        self.two_rotations()
+
+    def two_rotations(self):
         f=self.fixture
         self.run_step()
         self.previous=self.confirm(self.plan,'ipv6')
