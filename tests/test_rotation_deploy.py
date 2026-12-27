@@ -19,6 +19,64 @@ import rotation_deploy_server as server
 class RotationDeploymentTests(unittest.TestCase):
     order='rpn-order-'+'a'*32
 
+    def test_household_runtime_must_support_the_actual_activation_helper(self):
+        from rotation_home_probe import BOOT_BUILDS
+        machine='1'*32
+        def reply(runtime,**args):
+            return json.dumps(dict(machine=machine,runtime=runtime,**args)).encode()
+        for original,successor in BOOT_BUILDS.items():
+            self.assertEqual(d.checked_home(reply(original)),machine)
+            with self.assertRaises(d.BootPreparationRequired):
+                d.checked_home(reply(successor))
+        for unknown in [reply('f'*64),reply(None),reply(original,extra=True),b'{}',b'[]']:
+            with self.assertRaises(d.Blocked):
+                d.checked_home(unknown)
+
+    def test_boot_preparation_missing_stops_before_purchase_and_before_launch(self):
+        from rotation_home_probe import BOOT_BUILDS
+        answer=json.dumps(dict(machine='1'*32,runtime=next(iter(BOOT_BUILDS.values())))).encode()
+        def pack(source):
+            compile(source,'<isolated-home-inspection>','exec')
+            self.assertIn(b'linux_node_runtime.py',source)
+            self.assertNotIn(b'linux-node.json',source)
+            return 'metadata'
+        with patch.object(d.server,'validate_release'),patch.object(d,'read'), \
+                patch.object(d,'management_mode'),patch.object(d.patrol_transport,'ssh_argv',return_value=['fixture']), \
+                patch.object(d.setup,'command',side_effect=pack),patch.object(d.setup,'capture',return_value=answer) as capture, \
+                patch.object(d,'sign') as sign,patch.object(d,'owner_clear'), \
+                patch('finish_home_linux_node.read_status',return_value='pending'):
+            with self.assertRaises(d.BootPreparationRequired):
+                d.preflight(Path('/unused'))
+            capture.assert_called_once_with(['fixture','metadata'])
+            capture.reset_mock()
+            with self.assertRaises(d.BootPreparationRequired):
+                d.home_apply('2'*64,0,'3'*32)
+            capture.assert_called_once_with(['fixture','metadata'])
+            sign.assert_not_called()
+
+    def test_unprepared_boot_preflight_stops_coordinator_without_an_order_or_quit(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        import rotation_maintenance as maintenance
+        gen=trust.generation(self.order)
+        with patch.object(d.reg,'default_root',return_value=Path('/unused')), \
+                patch.object(d,'current',return_value={'order_tag':self.order}), \
+                patch.object(d,'preflight',side_effect=d.BootPreparationRequired), \
+                patch.object(sys,'argv',['fixture','preflight','--generation',gen]), \
+                redirect_stdout(StringIO()) as out:
+            d.main()
+        reply=json.loads(out.getvalue())
+        self.assertEqual(reply,dict(stage='preflight',status='blocked',generation=gen,
+                                   reason='home_boot_preparation_required'))
+        cloud=MagicMock(return_value=dict(state='armed',generation=gen))
+        with patch.object(maintenance,'public_json',return_value=reply) as request:
+            result=maintenance.tick(maintenance.initial(),lambda _:None,cloud,lambda: ({},{}),
+                                    deploy=MagicMock(side_effect=AssertionError))
+        self.assertEqual(result,'deployment_preflight_unavailable')
+        request.assert_called_once()
+        self.assertIn('preflight',request.call_args.args[0])
+        cloud.assert_called_once_with(None)
+
     @staticmethod
     def public(fill):
         wire=b'\0\0\0\x0bssh-ed25519\0\0\0 '+bytes([fill])*32

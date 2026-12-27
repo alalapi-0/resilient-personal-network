@@ -143,12 +143,33 @@ def routed_profile(source, address, direct_addresses, device):
 
 
 def check_profile(adapter, reg, address, old, new):
-    result=json.loads(adapter.check(reg))
+    payload=adapter.check(reg)
+    result=json.loads(payload)
     out=[x for x in result['outbounds'] if x['type']=='vless']
     tun=[x for x in result['inbounds'] if x['type']=='tun']
     need(len(out)==len(tun)==1 and out[0]['server']==address and not out[0].get('bind_interface') and not out[0].get('detour')
          and all(str(ipaddress.ip_network(a)) in tun[0]['route_exclude_address'] for a in old['addresses']+new),
          'ADAPTED_BYPASS_OR_NODE_CHANGED')
+    return sha(payload)
+
+
+def check_boot_set(adapter, old, profiles, checked):
+    """Before arming a switch, check the rollback profile and both replacement families."""
+    if not any(key in vars(adapter) for key in ('BOOT_SOURCE','boot_check','boot_seal','boot_name')):
+        return False  # The original approved, session-only runtime has no boot provider.
+    need(vars(adapter).get('BOOT_SOURCE')=='systemd-host-tpm2-v1'
+         and callable(vars(adapter).get('boot_check')), 'HOME_BOOT_ADAPTER_CHANGED')
+    deadline=time.monotonic()+25
+    for role in ('previous','ipv6','ipv4'):
+        reg=old if role=='previous' else profiles[role]
+        try:
+            digest=sha(adapter.boot_check(reg,deadline=deadline))
+        except Exception:
+            raise Refused('HOME_BOOT_PROFILE_UNAVAILABLE') from None
+        need(time.monotonic()<deadline,'HOME_BOOT_CHECK_TIMEOUT')
+        if role!='previous':
+            need(digest==checked[role],'HOME_BOOT_ROUTE_DRIFT')
+    return True
 
 
 def production_route(address, device):
@@ -229,8 +250,15 @@ def apply(state, plan, user_stage, source):
         need(live==plan['management'],'MANAGEMENT_CHANGED')
     management()
     run(['/usr/bin/systemctl','is-active',UNIT])
+    checked={}
     for k,addr in zip(('ipv4','ipv6'),plan['addresses']):
-        check_profile(adapter,plan['profiles'][k],addr,plan['management'],plan['addresses'])
+        checked[k]=check_profile(adapter,plan['profiles'][k],addr,plan['management'],plan['addresses'])
+    if check_boot_set(adapter,old,plan['profiles'],checked):
+        management()
+        run(['/usr/bin/systemctl','is-active',UNIT])
+        need(adapter.protected(MANIFEST)==old_raw,'REGISTRATION_DRIFT')
+        need(sha(RUNTIME.read_bytes())==plan['runtime_sha'],'RUNTIME_DRIFT')
+    for k in ('ipv4','ipv6'):
         write(state/(k+'.json'),encode(plan['profiles'][k]))
     write(state/'previous.json',old_raw)
     write(state/'status',b'armed')

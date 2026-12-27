@@ -1,5 +1,9 @@
 # resilient-personal-network
 
+在 Mac 用 `python3 -B scripts/maintain_linux_boot.py --inspect` 可只读核实[同代开机程序和巡检接续](docs/linux_boot_profiles.md)。升级和回退由主项目的本人终端入口协调。系统文件在位、服务加载和实际开机联网分别验收。
+
+Linux 登录前联网的[隔离验证](docs/linux_boot_profiles.md)可通过已登记的备用 SSH 一次执行。它用虚构配置验证读取，并在内存中演练原巡检登记的升级和回退。保留当前服务、桌面密钥环和换机登记。候选维护函数可在原换机锁内保存原程序、准备配置、交换版本和独立核对读取结果。核对失败时，只有原事务、两份程序和运行实例均可确认才回退。经授权的同代巡检更新可沿用原登记，无须重新导出节点。首次准备、分族诊断和后续换机仍需已解锁的原会话。
+
 SSH 备份维护候选的参数、安全边界与验收状态见[说明](docs/mac-linux-repair-20261115/SSH_BACKUP.md)。
 
 已有双栈反向 SSH 的程序维护由 Mac 从本仓库执行。日常连接走 `ssh lab-linux`，独立管理用 `ssh lab-linux-backup`。下列命令不新建 VPS，不更换身份或全局代理。源码和实际采用分开验收。
