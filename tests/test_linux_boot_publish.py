@@ -431,7 +431,9 @@ class Publication(unittest.TestCase):
         self.raw=tx.encode(self.plan)
         self.txn=a.sha(self.raw)
         self.stage=tx.user_dir(home)/self.txn/'plan.json'
-        self.stage.parent.mkdir(mode=0o700,parents=True)
+        # mkdir(parents=True) applies mode only to the last directory.
+        tx.user_dir(home).mkdir(mode=0o700,parents=True)
+        self.stage.parent.mkdir(mode=0o700)
         self.stage.write_bytes(self.raw)
         self.stage.chmod(0o600)
         if os.getuid()==0:
