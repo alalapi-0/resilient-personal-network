@@ -40,6 +40,21 @@ class BootPreparationRequired(Blocked):
     """This activation helper cannot prepare a replacement's sealed profiles."""
 
 
+class HomeHelperChanged(Blocked):
+    """The privileged entry point differs from this reviewed release."""
+
+
+class ActivationUnconfirmed(Blocked):
+    """No positive acknowledgement or restoration for a possible dispatch."""
+
+
+FAILURE_REASONS={
+    BootPreparationRequired:'home_boot_preparation_required',
+    HomeHelperChanged:'home_helper_changed',
+    ActivationUnconfirmed:'home_activation_unconfirmed',
+}
+
+
 class Pending(Exception):
     pass
 
@@ -87,10 +102,14 @@ def login(ssh):
     need(setup.capture(ssh+[cmd])==b'verified')
 
 
+def helper_digest():
+    return hashlib.sha256((SCRIPTS/'rotation_deploy_home.py').read_bytes()).hexdigest()
+
+
 def checked_home(reply):
     from rotation_home_probe import BOOT_BUILDS
     row=json.loads(reply)
-    need(isinstance(row,dict) and set(row)=={'machine','runtime'}
+    need(isinstance(row,dict) and set(row)=={'machine','runtime','helper'}
          and type(row['machine']) is str and re.fullmatch('[a-f0-9]{32}',row['machine'])
          and type(row['runtime']) is str and re.fullmatch('[a-f0-9]{64}',row['runtime']))
     # The current activation helper only stages the session keyring. A successful
@@ -98,6 +117,7 @@ def checked_home(reply):
     if row['runtime'] in BOOT_BUILDS.values():
         raise BootPreparationRequired()
     need(row['runtime'] in BOOT_BUILDS)
+    if row['helper']!=helper_digest():raise HomeHelperChanged()
     return row['machine']
 
 
@@ -105,21 +125,27 @@ def enrolled_home(mesh):
     probe=setup.command(b"""from pathlib import Path
 import hashlib,json,socket,os,stat,sys
 assert os.getuid()>0 and socket.gethostname().split('.')[0]=='lab-root'
-p=Path('/usr/local/sbin/rpn-rotation-activate');assert p.is_file() and p.stat().st_uid==0
+def measure(path,mode=None):
+ assert path.resolve(strict=True)==path
+ assert all(d.stat().st_uid==0 and not d.stat().st_mode&0o022 for d in path.parents)
+ with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+  before=os.fstat(stream.fileno())
+  assert stat.S_ISREG(before.st_mode) and before.st_uid==0 and before.st_nlink==1
+  assert not before.st_mode&0o022 and 0<before.st_size<=262144
+  assert mode is None or stat.S_IMODE(before.st_mode)==mode
+  body=stream.read(before.st_size+1)
+  assert len(body)==before.st_size and os.fstat(stream.fileno()).st_ctime_ns==before.st_ctime_ns
+ return before,hashlib.sha256(body).hexdigest()
+p=Path('/usr/local/sbin/rpn-rotation-activate')
 program=Path('/usr/local/lib/resilient-personal-network-linux/linux_node_runtime.py')
-assert program.resolve(strict=True)==program
-assert all(d.stat().st_uid==0 and not d.stat().st_mode&0o022 for d in program.parents)
-with os.fdopen(os.open(program,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
- before=os.fstat(stream.fileno())
- assert stat.S_ISREG(before.st_mode) and before.st_uid==0 and before.st_nlink==1
- assert not before.st_mode&0o022 and 0<before.st_size<=262144
- body=stream.read(before.st_size+1)
- assert len(body)==before.st_size and os.fstat(stream.fileno()).st_ctime_ns==before.st_ctime_ns
+authority,helper=measure(p,0o755)
+runtime,digest=measure(program)
 import subprocess
-assert subprocess.run(['/usr/bin/sudo','-n','-l',str(p)],capture_output=True).returncode==0
-after=program.lstat()
-assert os.path.samestat(before,after) and before.st_ctime_ns==after.st_ctime_ns
-print(json.dumps(dict(machine=Path('/etc/machine-id').read_text().strip(),runtime=hashlib.sha256(body).hexdigest())))
+assert subprocess.run(['/usr/bin/sudo','-n','-l',str(p)],capture_output=True,timeout=5).returncode==0
+for path,before in ((p,authority),(program,runtime)):
+ after=path.lstat()
+ assert os.path.samestat(before,after) and before.st_ctime_ns==after.st_ctime_ns
+print(json.dumps(dict(machine=Path('/etc/machine-id').read_text().strip(),runtime=digest,helper=helper)))
 """)
     return checked_home(setup.capture(mesh+[probe]))
 
@@ -187,7 +213,7 @@ with tempfile.TemporaryDirectory() as d:
 """
     proof=dict(key=' '.join(pub),ns=home.NAMESPACE,signature=packet['signature'],
                message=base64.b64encode(home.message(packet['generation'],packet['issued'],machine)).decode(),
-               helper_sha=hashlib.sha256((SCRIPTS/'rotation_deploy_home.py').read_bytes()).hexdigest())
+               helper_sha=helper_digest())
     need(setup.capture(mesh+[setup.command(program)],reg.encode(proof),15).strip()==b'signature_verified')
 
 
@@ -318,43 +344,82 @@ print(json.dumps(dict(inactive=all(get(u,'ActiveState') in ('inactive','failed')
     return result
 
 
-def home_apply(txn,staged,invocation):
+def launch_record(generation,txn,invocation,issued=None):
+    return dict(generation=generation,transaction=txn,invocation=invocation,issued=issued)
+
+
+def launch_time(progress):
+    # Older home_apply journals cannot distinguish a never-sent request from a
+    # lost reply. Only a newly staged, exact, unclaimed record permits signing.
+    record=progress.get('home_launch')
+    if not isinstance(record,dict):raise ActivationUnconfirmed()
+    issued=record.get('issued')
+    if (record!=launch_record(progress['generation'],progress['home_txn'],progress['home_invocation'],issued)
+            or issued is not None and (type(issued)!=int or issued<=0)):
+        raise ActivationUnconfirmed()
+    return issued
+
+
+def dispatch(root,folder,receipt,progress,mesh):
+    txn=progress['home_txn']
+    invocation=progress['home_invocation']
+    need(launch_time(progress) is None)
+    owner_clear(mesh)
+    machine=enrolled_home(mesh)
+    need(service_state(mesh,txn)==dict(inactive=True,invocation=invocation))
+    packet=sign(txn,machine)
+    wire=reg.encode(packet)
+    issued=packet['issued']
+    need(packet['generation']==txn and type(issued)==int and issued>0)
+    # advance owns advance.lock across this write, send and status checks.
+    # A crash between fsync and send deliberately leaves an uncertain request.
+    need(current(root)==receipt and read(folder,'progress.json')==progress)
+    claimed=dict(progress,home_launch=launch_record(progress['generation'],txn,invocation,issued))
+    store(folder,'progress.json',claimed)
+    need(read(folder,'progress.json')==claimed and current(root)==receipt)
+    try:
+        # Even a positive launch message is not a cutover receipt. The exact
+        # transaction status below is authoritative for every transport result.
+        setup.capture(mesh+['/usr/bin/sudo -n /usr/local/sbin/rpn-rotation-activate'],wire,35)
+    except (ValueError,OSError,subprocess.SubprocessError):
+        # The worker may already be awaiting the Mac. Recover by reading its
+        # original status even after a transport timeout, never by re-sending.
+        pass
+    return issued
+
+
+def home_apply(root,folder,receipt,progress):
     from finish_home_linux_node import read_status
+    txn=progress['home_txn']
+    need(re.fullmatch('[a-f0-9]{64}',txn))
     deadline=time.monotonic()+300
     mesh=patrol_transport.ssh_argv()
     state=read_status(mesh,txn,'',0)
-    if state.startswith('confirmed-'):
-        return
-    if state=='restored':raise RolledBack()
-    owner_clear(mesh)
+    issued=None
     if state=='pending':
-        packet=sign(txn,enrolled_home(mesh))
-        try:
-            launch=setup.capture(mesh+['/usr/bin/sudo -n /usr/local/sbin/rpn-rotation-activate'],
-                                 reg.encode(packet),35)
-            need(launch.strip()==b'home_transaction_launched')
-        except ValueError:
-            # An interrupted root launch may leave a prepared plan with no
-            # transient worker. A distinct, bounded same-order plan is safe only
-            # after both the guard window and an unchanged service invocation.
-            if time.time()-staged<330:raise Pending()
-            if (read_status(mesh,txn,'',0)=='pending' and
-                    service_state(mesh,txn)=={'inactive':True,'invocation':invocation}):
-                raise RolledBack()
-            raise
-    # A pending apply must be acknowledged promptly; the root worker otherwise
-    # rolls back independently of the Mac within its five-minute deadline.
-    while time.monotonic()+26<deadline:
-        state=read_status(mesh,txn,'',0)
+        issued=launch_time(progress)
+        if issued is None:
+            issued=dispatch(root,folder,receipt,progress,mesh)
+            state=read_status(mesh,txn,'',0)
+        elif not 0<=time.time()-issued<330:
+            raise ActivationUnconfirmed()
+    # The independent guard restores after five minutes. A missing unit or
+    # an unchanged invocation alone never proves that restoration succeeded.
+    confirmed=None
+    while True:
         if state.startswith('confirmed-'):return
         if state=='restored':raise RolledBack()
-        if state.startswith('awaiting-'):
-            remaining=int(deadline-time.monotonic())
-            if remaining<5:raise Pending()
+        remaining=int(deadline-time.monotonic())
+        if remaining<32:raise Pending()
+        if state.startswith('awaiting-') and confirmed!=state:
+            owner_clear(mesh)
             result=home_worker(patrol_transport.verified_backup_argv(),['confirm',txn],{},min(50,remaining))
-            need(result.get('confirmation')=='delivered')
-        time.sleep(1)
-    raise Pending()
+            need(result.get('generation')==txn and result.get('external_check')=='passed'
+                 and result.get('confirmation')=='delivered')
+            confirmed=state
+        if state=='pending' and (issued is None or not 0<=time.time()-issued<330):
+            raise ActivationUnconfirmed()
+        state=read_status(mesh,txn,state,5)
 
 
 def home_patrol(txn,previous=None):
@@ -424,13 +489,16 @@ def step(root,folder,receipt,state):
             return dict(state,stage='early_management',management_first=True)
         txn=home_stage(path,state['management_first'],state.get('attempt',0))
         details=service_state(patrol_transport.ssh_argv(),txn)
-        extra.update(home_txn=txn,home_staged_at=int(time.time()),home_invocation=details['invocation'])
+        need(details['inactive'] and txn!=state.get('home_txn'))
+        extra.update(home_txn=txn,home_staged_at=int(time.time()),home_invocation=details['invocation'],
+                     home_launch=launch_record(gen,txn,details['invocation']))
     elif stage=='home_apply':
-        try:home_apply(state['home_txn'],state['home_staged_at'],state['home_invocation'])
+        try:home_apply(root,folder,receipt,state)
         except RolledBack:
             attempt=state.get('attempt',0)+1
             need(attempt<=3)
-            return dict(state,stage='home_stage',attempt=attempt)
+            return dict(state,stage='home_stage',attempt=attempt,home_launch=None)
+        extra['home_launch']=None
     elif stage=='home_patrol':
         home_patrol(state['home_txn'],state['previous_egress_sha256'] if state['management_first'] else None)
     elif stage=='mac':
@@ -493,6 +561,8 @@ def advance(root, expected_generation=None):
             need(current(root)==receipt)
             if new!=state:store(path,'progress.json',new)
             return dict(status='ready' if new['stage']=='ready' else 'pending',stage=new['stage'],generation=gen)
+        except tuple(FAILURE_REASONS) as exc:
+            return dict(status='blocked',stage=stage,generation=gen,reason=FAILURE_REASONS[type(exc)])
         except Exception as exc:
             return dict(status='pending' if isinstance(exc,(Pending,subprocess.TimeoutExpired)) else 'blocked',
                         stage=stage,generation=gen)
@@ -510,8 +580,8 @@ def main():
         if args.action=='advance': report=advance(root,gen)
         else:
             preflight(root);report=dict(status='ready',stage='preflight',generation=gen)
-    except BootPreparationRequired:
-        report=dict(status='blocked',stage='preflight',reason='home_boot_preparation_required',generation=gen)
+    except tuple(FAILURE_REASONS) as exc:
+        report=dict(status='blocked',stage='preflight',reason=FAILURE_REASONS[type(exc)],generation=gen)
     except Exception:
         report=dict(status='blocked',stage='preflight' if args.action=='preflight' else 'order')
         if gen:report['generation']=gen

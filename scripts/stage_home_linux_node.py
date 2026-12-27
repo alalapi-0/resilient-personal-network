@@ -71,10 +71,21 @@ def worker(action, token=None):
         need(sha(plan)==token,'STAGE_DRIFT')
         p=json.loads(plan)
         need(ns['old_link'](p['source'])==p['management'],'OLD_MANAGEMENT_CHANGED')
+        reply=folder/'reply'
+        uid=os.getuid()
+        def pending():
+            state=ns['own_file'](reply/'status',uid)
+            need(state in (b'awaiting-ipv4',b'awaiting-ipv6'),'NO_PENDING_CONFIRMATION')
+            challenge=ns['own_file'](reply/'challenge',uid)
+            need(re.fullmatch(b'[0-9a-f]{40}',challenge),'NO_PENDING_CONFIRMATION')
+            return state,challenge
+        state,challenge=pending()
         ns['verify_network'](p['addresses'][0])
-        challenge=(folder/'reply/challenge').read_bytes()
-        need(re.fullmatch(b'[0-9a-f]{40}',challenge),'NO_PENDING_CONFIRMATION')
-        write(folder/'reply/accepted',challenge)
+        need(pending()==(state,challenge),'CONFIRMATION_CHANGED')
+        accepted=reply/'accepted'
+        if not os.path.lexists(accepted):
+            write(accepted,challenge)
+        need(ns['own_file'](accepted,uid)==challenge,'CONFIRMATION_CHANGED')
         print(json.dumps({'generation':token,'external_check':'passed','confirmation':'delivered'}))
         return
     need(action=='stage' and token is None,'INVALID_TRANSACTION')
