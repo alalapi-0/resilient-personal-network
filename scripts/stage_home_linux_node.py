@@ -102,6 +102,7 @@ def worker(action, token=None):
         need(not set(addr).intersection(old['addresses']),'CANDIDATE_EQUALS_PRODUCTION')
     plan=dict(schema=1,addresses=addr,source=packet['registry'],management=old,profiles={},
               runtime_sha=sha(ns['RUNTIME'].read_bytes()))
+    adapted={}
     for k,address in zip(('ipv4','ipv6'),addr):
         cfg=ns['routed_profile'](packet['config'],address,old['addresses']+addr,old['device'])
         digest=sha(encode(cfg))
@@ -113,7 +114,7 @@ def worker(action, token=None):
             adapter.store(reg,encode(cfg))
         else:
             need(status=='one_unlocked','CREDENTIAL_UNVERIFIED')
-        ns['check_profile'](adapter,reg,address,old,addr)
+        adapted[k]=ns['check_profile'](adapter,reg,address,old,addr)
         plan['profiles'][k]=reg
     raw=encode(plan); generation=sha(raw)
     root.mkdir(mode=0o700,exist_ok=True)
@@ -135,7 +136,14 @@ def worker(action, token=None):
     write(wrapper,('#!/bin/sh\nset -eu\n'+shlex.join(command)+
                   '\nprintf \'%s\\n\' \'已提交切换，正在等待 Mac 验证。\'\n').encode())
     wrapper.chmod(0o700)
-    print(json.dumps({'generation':generation,'profiles':'checked','production':'unchanged'}))
+    result={'generation':generation,'profiles':'checked','production':'unchanged'}
+    if packet.get('measure_routes') is True:
+        # Do not change the activation plan or export the adapted configuration.
+        # The coordinator must bind these measurements to the exact staged bytes.
+        result['routes']=dict(transaction=generation,source=plan['source'],runtime=plan['runtime_sha'],
+            **{k:dict(adapted=adapted[k],config=reg['config_sha256'],manifest=sha(encode(reg)))
+               for k,reg in plan['profiles'].items()})
+    print(json.dumps(result))
 
 
 if __name__=='__main__':
