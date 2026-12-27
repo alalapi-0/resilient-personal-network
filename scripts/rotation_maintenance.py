@@ -25,6 +25,8 @@ CLOUD_STATES = {
     'armed', 'fresh_incident_required', 'order_accepted', 'order_uncertain', 'candidate_ready',
     'enrollment_required',
 }
+PREFLIGHT_REASONS = ('home_boot_preparation_required', 'home_helper_changed')
+APPLY_REASONS = PREFLIGHT_REASONS + ('home_activation_unconfirmed',)
 DEPLOY_STAGES = {
     'boot_trust', 'server', 'home_test', 'home_stage', 'home_apply', 'home_patrol',
     'mac', 'management', 'mac_patrol', 'home_evidence', 'device_exports', 'ready',
@@ -171,6 +173,9 @@ def before_purchase(generation, home):
                              'preflight', '--generation', generation], None, 85)
     if (preflight.get('generation') != generation or preflight.get('status') != 'ready'
             or preflight.get('stage') != 'preflight'):
+        if (preflight.get('generation') == generation and preflight.get('stage') == 'preflight'
+                and preflight.get('status') == 'blocked' and preflight.get('reason') in PREFLIGHT_REASONS):
+            return preflight['reason']
         return 'deployment_preflight_unavailable'
     # No future permission for SIGTERM is inferred from this incident. The
     # home program binds a supported normal quit to its own fresh local proof.
@@ -215,7 +220,7 @@ def tick(state, save, cloud, evidence=collect, deploy=advance, post=notify, pref
         fresh, home = bundle
         blocked = preflight(generation, home)
         if blocked:
-            require(blocked in ('owner_exit_unconfirmed', 'deployment_preflight_unavailable'))
+            require(blocked in ('owner_exit_unconfirmed', 'deployment_preflight_unavailable') + PREFLIGHT_REASONS)
             return record(blocked)
         reply = cloud(fresh)
         gate = reply['state']
@@ -243,6 +248,9 @@ def tick(state, save, cloud, evidence=collect, deploy=advance, post=notify, pref
     # All current clients and both new heartbeat endpoints have passed when the
     # deployer enters heartbeat_retire. Cleanup on the former VPS can take longer.
     status = 'completed' if result['status'] == 'ready' else 'deployment_' + result['status'] + '_' + result['stage']
+    if (result['status'] == 'blocked' and result['stage'] == 'home_apply'
+            and result.get('reason') in APPLY_REASONS):
+        status = result['reason']
     changes = {'last_deployment': generation} if status == 'completed' else {}
     if (result['stage'] in ('heartbeat_retire', 'ready')
             and generation not in (state['notified'], state['pending_notice'])):

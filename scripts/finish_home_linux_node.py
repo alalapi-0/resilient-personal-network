@@ -13,14 +13,45 @@ from stage_home_linux_node import hidden_remote
 
 
 def read_status(ssh, generation, previous, seconds):
+    if (not re.fullmatch(r'[a-f0-9]{64}', generation) or type(seconds) is not int
+            or not 0 <= seconds <= 30):
+        raise ValueError('invalid_status_request')
+    # Bind an existing reply to the staged plan before it can release an order.
+    # A missing status is pending only for an intact, untouched reply directory.
     program = """
 from pathlib import Path
-import sys, time
-p = Path.home()/'.local/state/rpn-home-node'/sys.argv[1]/'reply/status'
+import hashlib, os, stat, sys, time
+folder = Path.home()/'.local/state/rpn-home-node'/sys.argv[1]
+reply = folder/'reply'
+def check(ok):
+    if not ok:
+        raise ValueError('unverified_home_reply')
+def private_file(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        st = os.fstat(src.fileno())
+        check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+              and not st.st_mode & 0o077 and 0 < st.st_size <= limit)
+        body = src.read(st.st_size+1)
+        after = path.lstat()
+        check(len(body) == st.st_size and os.path.samestat(st, after) and st.st_ctime_ns == after.st_ctime_ns)
+        return body
+def check_stage():
+    for path in (folder.parent, folder, reply):
+        info = path.lstat()
+        check(stat.S_ISDIR(info.st_mode) and path.resolve(strict=True) == path
+              and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
+    check(hashlib.sha256(private_file(folder/'plan.json', 65536)).hexdigest() == sys.argv[1])
+check_stage()
 end = time.monotonic() + int(sys.argv[3])
 while True:
-    value = p.read_text() if p.exists() else 'pending'
+    try:
+        value = private_file(reply/'status', 32).decode('ascii')
+        check(value in ('awaiting-ipv4','awaiting-ipv6','confirmed-ipv4','confirmed-ipv6','restored'))
+    except FileNotFoundError:
+        check(not any(reply.iterdir()))
+        value = 'pending'
     if value != sys.argv[2] or time.monotonic() >= end:
+        check_stage()
         print(value)
         break
     time.sleep(0.5)
