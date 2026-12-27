@@ -112,12 +112,11 @@ def diagnose(job):
                  and job["tcp"] in home.VALID["entry4"] and home.approved_wifi(device))
     address = addresses[0 if family == 4 else 1]
     home.require(home.route(address) == device)
-    staged = root/".local/state/rpn-home-node"/binding["transaction"]/"plan.json"
-    raw = home.file_bytes(staged, 16384)
-    plan = json.loads(raw)
-    home.require(home.digest(raw) == binding["transaction"])
+    plan = home.stage_plan(root, binding["transaction"])
+    enrolled = json.loads(home.file_bytes(root/".local/lib/rpn-rotation/home-binding.json", 1024))
+    home.require(home.check_binding(enrolled, job["generation"]) == binding)
     adapter_bytes = home.protected_root_bytes(ADAPTER)
-    home.require(home.digest(adapter_bytes) == plan["runtime_sha"])
+    home.require(home.service_matches(root, binding, adapter=adapter_bytes))
     adapter = types.ModuleType("adopted_node_runtime")
     adapter.__file__ = str(ADAPTER)
     exec(compile(adapter_bytes, str(ADAPTER), "exec"), adapter.__dict__)

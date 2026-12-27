@@ -36,6 +36,10 @@ class Blocked(Exception):
     pass
 
 
+class BootPreparationRequired(Blocked):
+    """This activation helper cannot prepare a replacement's sealed profiles."""
+
+
 class Pending(Exception):
     pass
 
@@ -83,18 +87,41 @@ def login(ssh):
     need(setup.capture(ssh+[cmd])==b'verified')
 
 
+def checked_home(reply):
+    from rotation_home_probe import BOOT_BUILDS
+    row=json.loads(reply)
+    need(isinstance(row,dict) and set(row)=={'machine','runtime'}
+         and type(row['machine']) is str and re.fullmatch('[a-f0-9]{32}',row['machine'])
+         and type(row['runtime']) is str and re.fullmatch('[a-f0-9]{64}',row['runtime']))
+    # The current activation helper only stages the session keyring. A successful
+    # signer check cannot establish readiness for a sealed-profile replacement.
+    if row['runtime'] in BOOT_BUILDS.values():
+        raise BootPreparationRequired()
+    need(row['runtime'] in BOOT_BUILDS)
+    return row['machine']
+
+
 def enrolled_home(mesh):
     probe=setup.command(b"""from pathlib import Path
-import socket,os,sys
+import hashlib,json,socket,os,stat,sys
 assert os.getuid()>0 and socket.gethostname().split('.')[0]=='lab-root'
 p=Path('/usr/local/sbin/rpn-rotation-activate');assert p.is_file() and p.stat().st_uid==0
+program=Path('/usr/local/lib/resilient-personal-network-linux/linux_node_runtime.py')
+assert program.resolve(strict=True)==program
+assert all(d.stat().st_uid==0 and not d.stat().st_mode&0o022 for d in program.parents)
+with os.fdopen(os.open(program,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+ before=os.fstat(stream.fileno())
+ assert stat.S_ISREG(before.st_mode) and before.st_uid==0 and before.st_nlink==1
+ assert not before.st_mode&0o022 and 0<before.st_size<=262144
+ body=stream.read(before.st_size+1)
+ assert len(body)==before.st_size and os.fstat(stream.fileno()).st_ctime_ns==before.st_ctime_ns
 import subprocess
 assert subprocess.run(['/usr/bin/sudo','-n','-l',str(p)],capture_output=True).returncode==0
-print(Path('/etc/machine-id').read_text().strip())
+after=program.lstat()
+assert os.path.samestat(before,after) and before.st_ctime_ns==after.st_ctime_ns
+print(json.dumps(dict(machine=Path('/etc/machine-id').read_text().strip(),runtime=hashlib.sha256(body).hexdigest())))
 """)
-    ident=setup.capture(mesh+[probe]).decode().strip()
-    need(re.fullmatch('[a-f0-9]{32}',ident))
-    return ident
+    return checked_home(setup.capture(mesh+[probe]))
 
 
 def sign(txn, machine):
@@ -483,6 +510,8 @@ def main():
         if args.action=='advance': report=advance(root,gen)
         else:
             preflight(root);report=dict(status='ready',stage='preflight',generation=gen)
+    except BootPreparationRequired:
+        report=dict(status='blocked',stage='preflight',reason='home_boot_preparation_required',generation=gen)
     except Exception:
         report=dict(status='blocked',stage='preflight' if args.action=='preflight' else 'order')
         if gen:report['generation']=gen

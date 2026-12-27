@@ -1,4 +1,5 @@
 import ipaddress
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,31 @@ with patch.dict(sys.modules, {"rotation_home_probe": home}):
 
 
 class HomeProtocolTests(unittest.TestCase):
+    def test_diagnosis_rejects_stale_metadata_or_swapped_code_before_executing_adapter(self):
+        source = b"raise AssertionError('unexpected execution')"
+        original = "4"*64
+        components = [["unit","9"*64], ["program",home.digest(source)]]
+        with patch.dict(home.BOOT_BUILDS, {original:home.digest(source)}), \
+             patch.object(home, 'home_stage', return_value=(('first','second'),'device')), \
+             patch.object(home, 'stage_plan', return_value={'runtime_sha':original}), \
+             patch.object(home, 'service_components', return_value=components), \
+             patch.object(home, 'approved_wifi', return_value=True), \
+             patch.object(home, 'route', return_value='device'), \
+             patch.object(home, 'file_bytes') as read, patch.object(home, 'protected_root_bytes') as program:
+            binding, prior, _ = home.binding_options("1"*64, 12345, "7"*64, original, components)
+            job = dict(binding=binding, generation=binding["generation"], family=4, second=False, tcp="up")
+            read.return_value = json.dumps(prior).encode()
+            with self.assertRaises(ValueError):
+                protocol.diagnose(job)
+            program.assert_not_called()
+            read.return_value = json.dumps(binding).encode()
+            program.return_value = source + b"\n"
+            with self.assertRaises(ValueError):
+                protocol.diagnose(job)
+            program.return_value = source
+            with self.assertRaisesRegex(AssertionError, 'unexpected execution'):
+                protocol.diagnose(job)
+
     def test_tcp_open_and_handshake_failure_is_confirmed_only_with_physical_attempt(self):
         self.assertEqual(protocol.assess("transport_failed", "transport_failed", True, "up", True), "unusable")
         self.assertEqual(protocol.assess("transport_failed", "transport_failed", False, "up", True), "unknown")
@@ -40,13 +66,13 @@ class HomeProtocolTests(unittest.TestCase):
 
     def test_production_check_does_not_exhaust_the_half_hour_probe(self):
         # A normal production sample never starts the two diagnostic clients.
-        binding = {"service_sha256": "f"*64, "transaction":"a"*64, "proxy_port":23456}
+        binding = dict(schema=1, generation="c"*64, service_sha256="f"*64, transaction="a"*64, proxy_port=23456)
         generation = "c"*64
         addrs = tuple(map(ipaddress.ip_address, ("192.0.2.1", "2001:db8::1")))
         with patch.object(home, "home_stage", return_value=(addrs, "testwifi")), \
              patch.object(home, "approved_wifi", return_value=True), \
              patch.object(home, "active_service", return_value="fresh invocation"), \
-             patch.object(home, "service_identity", return_value="f"*64), \
+             patch.object(home, "service_matches", return_value=True), \
              patch.object(home, "addresses_on", return_value=set()), \
              patch.object(home, "direct_check", return_value="ok"), \
              patch.object(home, "proxy_check", side_effect=lambda h,p,g,d:"match" if g else "ok"), \

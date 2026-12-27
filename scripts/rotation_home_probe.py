@@ -24,6 +24,14 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 EGRESS = ("api.ipify.org", "checkip.amazonaws.com")
 DOMESTIC = ("www.baidu.com", "www.qq.com")
 SERVICE = "linux-agent-network.service"
+# Program builds only. A boot maintenance change cannot enroll a new service,
+# systemd unit, drop-in, network generation or transaction.
+BOOT_BUILDS = {
+    "aa998ecb8da65b32a715c80d8e5496c8db62d81a7f069ed476ac1f677088fdff":
+        "dc04de1c7b9852c0620295c9b2fab09e63d5a5e47f9dcdf634e76b6d5211ce87",
+    "ab4b8f2390a36776be97b2942ddce4293f9e463f52d3ce2258861ce5c6f57ea0":
+        "e464f77959fdedb644c43eef98a46d024f74b69aa0cda0dcde3fd8da1e908931",
+}
 ROUND_KEYS = {"time", "home_wifi", "service", "direct_https", "proxy_egress", "openai", "entry4", "entry6", "family4", "family6"}
 VALID = {
     "home_wifi": {"approved", "unknown"}, "service": {"adopted", "unknown"},
@@ -136,7 +144,7 @@ def protected_root_bytes(path):
     return path.read_bytes()
 
 
-def service_identity():
+def service_components():
     args = ["/usr/bin/systemctl", "show", SERVICE, "-p", "MainPID,FragmentPath,DropInPaths,User"]
     result = command(args)
     values = dict(s.split("=", 1) for s in result.stdout.decode().splitlines() if "=" in s)
@@ -152,10 +160,47 @@ def service_identity():
     require(proc.stat().st_uid == 0 and (proc/"cmdline").read_bytes() == b"\0".join(argv) + b"\0")
     require(all(p.is_absolute() and p.suffix == ".conf" for p in dropins))
     files = [fragment, *dropins, local]
-    signed = [[str(f), digest(protected_root_bytes(f))] for f in files]
+    return [[str(f), digest(protected_root_bytes(f))] for f in files]
+
+
+def service_digest(signed):
     # This identity survives an ordinary service restart. The kernel invocation ID below
     # is used only to detect concurrent replacement within a particular observation.
     return digest(json.dumps(signed, separators=(",", ":")).encode("ascii"))
+
+
+def stage_plan(home, txn):
+    require(isinstance(txn, str) and re.fullmatch("[0-9a-f]{64}", txn))
+    raw = file_bytes(home/".local/state/rpn-home-node"/txn/"plan.json", 16384)
+    require(digest(raw) == txn)
+    return json.loads(raw)
+
+
+def binding_options(generation, port, txn, original, components):
+    """Derive both identities from one observation, changing only the program digest."""
+    require(isinstance(original, str) and re.fullmatch("[0-9a-f]{64}", original))
+    name, running = components[-1]
+    reviewed = BOOT_BUILDS.get(original)
+    require(running == original or reviewed is not None and running == reviewed)
+    before = service_digest([*components[:-1], [name, original]])
+    normal = check_binding(dict(schema=1, generation=generation, proxy_port=port,
+                                transaction=txn, service_sha256=before), generation)
+    successor = None
+    if reviewed is not None:
+        after = service_digest([*components[:-1], [name, reviewed]])
+        successor = check_binding(dict(normal, schema=2, previous_service_sha256=before,
+                                       service_sha256=after), generation)
+    return (normal if running == original else successor), normal, successor
+
+
+def service_matches(home, binding, *, adapter=None):
+    plan = stage_plan(home, binding["transaction"])
+    components = service_components()
+    if adapter is not None:
+        require(digest(adapter) == components[-1][1])
+    expected, _, _ = binding_options(binding["generation"], binding["proxy_port"], binding["transaction"],
+                                     plan["runtime_sha"], components)
+    return binding == expected
 
 
 def approved_wifi(device):
@@ -183,11 +228,8 @@ def approved_wifi(device):
 
 
 def home_stage(home, txn, generation):
-    require(isinstance(txn, str) and re.fullmatch("[0-9a-f]{64}", txn))
+    plan = stage_plan(home, txn)
     folder = home/".local/state/rpn-home-node"/txn
-    raw = file_bytes(folder/"plan.json", 16384)
-    require(digest(raw) == txn)
-    plan = json.loads(raw)
     status = file_bytes(folder/"reply/status", 32)
     require(status in (b"confirmed-ipv4", b"confirmed-ipv6"))
     addresses = tuple(ipaddress.ip_address(a) for a in plan["addresses"])
@@ -335,7 +377,7 @@ def sample(home, binding, generation, second):
     if approved_wifi(device):
         r["home_wifi"] = "approved"
     invocation = active_service()
-    if service_identity() != binding["service_sha256"] or r["home_wifi"] != "approved":
+    if not service_matches(home, binding) or r["home_wifi"] != "approved":
         return r
     local = addresses_on(device)
     r["service"] = "adopted"
@@ -361,15 +403,22 @@ def sample(home, binding, generation, second):
     # An association, production service or accepted transaction that changed during diagnosis
     # cannot corroborate a purchased replacement.
     if (not approved_wifi(device) or invocation != active_service()
-            or service_identity() != binding["service_sha256"]
+            or not service_matches(home, binding)
             or (addresses, device) != home_stage(home, binding["transaction"], generation)):
         r["service"] = "unknown"
     return r
 
 
 def check_binding(binding, generation):
-    require(isinstance(binding, dict) and set(binding) == {"schema", "transaction", "generation", "proxy_port", "service_sha256"}
-            and type(binding["schema"]) is int and binding["schema"] == SCHEMA and binding["generation"] == generation
+    require(isinstance(binding, dict) and type(binding.get("schema")) is int and binding["schema"] in (1, 2))
+    keys = {"schema", "transaction", "generation", "proxy_port", "service_sha256"}
+    if binding["schema"] == 2:
+        keys.add("previous_service_sha256")
+        previous = binding.get("previous_service_sha256")
+        require(isinstance(previous, str) and re.fullmatch("[0-9a-f]{64}", previous)
+                and previous != binding.get("service_sha256"))
+    require(set(binding) == keys and binding["generation"] == generation
+            and isinstance(generation, str) and re.fullmatch("[0-9a-f]{64}", generation)
             and isinstance(binding["transaction"], str) and re.fullmatch("[0-9a-f]{64}", binding["transaction"])
             and type(binding["proxy_port"]) is int and 1 <= binding["proxy_port"] <= 65535
             and isinstance(binding["service_sha256"], str) and re.fullmatch("[0-9a-f]{64}", binding["service_sha256"]))
@@ -458,7 +507,7 @@ def owner_gate(mode, home):
         preflight_binding = check_binding(binding, obj["generation"])
         home_stage(home, preflight_binding["transaction"], binding["generation"])
         active_service()
-        require(preflight_binding["service_sha256"] == service_identity())
+        require(service_matches(home, preflight_binding))
     # On the actual registered Linux package the desktop entry has no exported quit action,
     # and no authenticated app menu or tray provider is available. Closing its window was
     # observed to leave the app-server running. Both paths therefore only inspect identity.
@@ -480,7 +529,7 @@ def main():
             b = check_binding(json.loads(file_bytes(home/".local/lib/rpn-rotation/home-binding.json", 1024)), req["generation"])
             home_stage(home, b["transaction"], b["generation"])
             active_service()
-            require(b["service_sha256"] == service_identity())
+            require(service_matches(home, b))
             status = "current"
         except Exception:
             status = "unknown"

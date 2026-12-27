@@ -71,7 +71,10 @@ class HomeProbeTests(unittest.TestCase):
         addresses = [ipaddress.ip_address("192.0.2.1"),ipaddress.ip_address("2001:db8::1")]
         with patch.object(probe, 'home_stage',return_value=(addresses,'wlan0')), \
                 patch.object(probe,'approved_wifi',return_value=True), \
-                patch.object(probe,'active_service',return_value='1'*32), patch.object(probe,'service_identity',return_value='2'*64), patch.object(probe,'entry') as port:
+                patch.object(probe,'active_service',return_value='1'*32), \
+                patch.object(probe,'stage_plan',return_value={"runtime_sha":"2"*64}), \
+                patch.object(probe,'service_components',return_value=[["unit","a"*64],["program","2"*64]]), \
+                patch.object(probe,'entry') as port:
             result = probe.collect(challenge,Path('/unused'),binding)
             self.assertEqual(result['verdict'],'unknown')
             port.assert_not_called()
