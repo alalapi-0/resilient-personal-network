@@ -106,7 +106,7 @@ def helper_digest():
     return hashlib.sha256((SCRIPTS/'rotation_deploy_home.py').read_bytes()).hexdigest()
 
 
-def checked_home(reply):
+def checked_home(reply, *, expected_runtime=None):
     from rotation_home_probe import BOOT_BUILDS
     row=json.loads(reply)
     need(isinstance(row,dict) and set(row)=={'machine','runtime','helper'}
@@ -116,12 +116,12 @@ def checked_home(reply):
     # signer check cannot establish readiness for a sealed-profile replacement.
     if row['runtime'] in BOOT_BUILDS.values():
         raise BootPreparationRequired()
-    need(row['runtime'] in BOOT_BUILDS)
+    need(row['runtime'] in BOOT_BUILDS and (expected_runtime is None or row['runtime']==expected_runtime))
     if row['helper']!=helper_digest():raise HomeHelperChanged()
     return row['machine']
 
 
-def enrolled_home(mesh):
+def enrolled_home(mesh, *, expected_runtime=None):
     probe=setup.command(b"""from pathlib import Path
 import hashlib,json,socket,os,stat,sys
 assert os.getuid()>0 and socket.gethostname().split('.')[0]=='lab-root'
@@ -147,7 +147,7 @@ for path,before in ((p,authority),(program,runtime)):
  assert os.path.samestat(before,after) and before.st_ctime_ns==after.st_ctime_ns
 print(json.dumps(dict(machine=Path('/etc/machine-id').read_text().strip(),runtime=digest,helper=helper)))
 """)
-    return checked_home(setup.capture(mesh+[probe]))
+    return checked_home(setup.capture(mesh+[probe]),expected_runtime=expected_runtime)
 
 
 def sign(txn, machine):
@@ -301,7 +301,7 @@ def home_worker(mesh, cmd, contents, timeout=140):
     return json.loads(setup.capture(mesh+[worker],json.dumps(dict(contents,adopt=adopt)).encode(),timeout))
 
 
-def home_stage(path, management_first=False, attempt=0):
+def home_stage(path, management_first=False, attempt=0, *, retain=None):
     node=setup.export_node(path)
     cfg=secure_client.derive_profiles(node)['profiles']['singbox-linux-tun']
     need(type(attempt)==int and 0<=attempt<=3)
@@ -315,9 +315,14 @@ def home_stage(path, management_first=False, attempt=0):
     c=read(path.parent,path.name)
     entry, pin=reg.load()
     need((entry['endpoint']==node['host'])==management_first)
-    out=home_worker(patrol_transport.ssh_argv(),['stage'],dict(config=cfg,addresses=[c['ipv4'],c['ipv6']],registry=pin,management_first=management_first))
+    out=home_worker(patrol_transport.ssh_argv(),['stage'],dict(config=cfg,addresses=[c['ipv4'],c['ipv6']],
+                    registry=pin,management_first=management_first,measure_routes=retain is not None))
     txn=out.get('generation','')
     need(out.get('profiles')=='checked' and re.fullmatch('[a-f0-9]{64}',txn))
+    if retain is not None:
+        from rotation_boot_transition import checked_routes
+        need(out.get('production')=='unchanged')
+        retain(checked_routes(out.get('routes'),txn,pin))
     return txn
 
 
@@ -365,7 +370,12 @@ def dispatch(root,folder,receipt,progress,mesh):
     invocation=progress['home_invocation']
     need(launch_time(progress) is None)
     owner_clear(mesh)
-    machine=enrolled_home(mesh)
+    runtime=None
+    if 'home_routes' in progress:
+        from rotation_boot_transition import checked_routes
+        _,revision=reg.load()
+        runtime=checked_routes(progress['home_routes'],txn,revision)['runtime']
+    machine=enrolled_home(mesh,expected_runtime=runtime)
     need(service_state(mesh,txn)==dict(inactive=True,invocation=invocation))
     packet=sign(txn,machine)
     wire=reg.encode(packet)
@@ -487,7 +497,8 @@ def step(root,folder,receipt,state):
     elif stage=='home_stage':
         if not state['management_first'] and management_mode()=='independent_mesh':
             return dict(state,stage='early_management',management_first=True)
-        txn=home_stage(path,state['management_first'],state.get('attempt',0))
+        txn=home_stage(path,state['management_first'],state.get('attempt',0),
+                       retain=lambda record:extra.update(home_routes=record))
         details=service_state(patrol_transport.ssh_argv(),txn)
         need(details['inactive'] and txn!=state.get('home_txn'))
         extra.update(home_txn=txn,home_staged_at=int(time.time()),home_invocation=details['invocation'],
@@ -497,7 +508,7 @@ def step(root,folder,receipt,state):
         except RolledBack:
             attempt=state.get('attempt',0)+1
             need(attempt<=3)
-            return dict(state,stage='home_stage',attempt=attempt,home_launch=None)
+            return dict(state,stage='home_stage',attempt=attempt,home_launch=None,home_routes=None)
         extra['home_launch']=None
     elif stage=='home_patrol':
         home_patrol(state['home_txn'],state['previous_egress_sha256'] if state['management_first'] else None)
