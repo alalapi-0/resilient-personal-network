@@ -27,6 +27,23 @@ class Handoff(unittest.TestCase):
         m.subprocess=Mock()
         m.subprocess.run.side_effect=AssertionError('no external operations')
 
+    def test_probe_publication_uses_system_dbus_without_a_terminal(self):
+        m = self.m
+        files = m.contents((*m.INSPECT,'rotation_home_protocol.py'))
+        def call(args,*,input,capture_output,timeout):
+            self.assertEqual(args[-2:],['lab-linux-backup','/usr/bin/python3 -IB -'])
+            self.assertIn('-T',args)
+            self.assertIn('ForwardAgent=no',args)
+            self.assertIn('ClearAllForwardings=yes',args)
+            self.assertNotIn('-t',args)
+            self.assertTrue(capture_output)
+            self.assertEqual(timeout,97)
+            compile(input,'<publish>','exec')
+            return SimpleNamespace(returncode=0,stdout=b'home_probe_installed_healthy\n')
+        m.subprocess.run.side_effect=call
+        m.publish(self.registry,self.transport,self.current,'upgraded',files)
+        self.assertEqual(m.subprocess.run.call_count,1)
+
     def test_inspection_has_no_privileged_action_and_rejects_bad_receipts(self):
         m=self.m
         def read(args,*,input,capture_output,timeout):

@@ -184,7 +184,10 @@ def publish(registry, transport, before, direction, files):
     revision, generation, ssh = destination(registry, transport)
     need((revision,generation)==(before['revision'],before['generation']), 'management_changed')
     code = pack(files, 'publish_here(files,'+repr(before)+','+repr(direction)+')')
-    result = subprocess.run(ssh+['/usr/bin/python3 -ISB -'], input=code.encode(), capture_output=True, timeout=97)
+    # The non-privileged publisher validates the live NetworkManager association.
+    # Match the enrolled probe: -S would hide Ubuntu's system python3-dbus.
+    # Keep -I for user-site / environment isolation. The owner step still uses -ISB.
+    result = subprocess.run(ssh+['/usr/bin/python3 -IB -'], input=code.encode(), capture_output=True, timeout=97)
     need(result.returncode==0 and result.stdout==b'home_probe_installed_healthy\n',
          'check_publication_before_retry')
     need(destination(registry, transport)==(revision,generation,ssh), 'management_changed')
