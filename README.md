@@ -1,5 +1,15 @@
 # resilient-personal-network
 
+[本次同步与 Linux Codex 恢复计划](docs/53_github_linux_game_recovery.md)列出了主分支核对、原任务续接和一小时观察的验收条件。
+
+[查看 2027 年 1 月 1 日的网络调查报告](docs/52_network_investigation_report.md)，了解手机新配置的实机结果、家庭代理、反向 SSH 和当前未验收项。
+
+三端配置目标已按机主最终范围完成，见[收尾记录](docs/49_three_device_repair_report.md#第二十一轮)和[VPS 配置评估](docs/52_network_investigation_report.md#vps-配置评估)。[修订计划](docs/50_network_repair_plan.md)、[目标模式执行 Prompt](docs/51_network_repair_goal.md)、[前版计划](docs/47_three_device_repair_plan.md)和[前版 Prompt](docs/48_three_device_repair_goal.md)保留供追溯。
+
+Mac 当前使用公司网络，不开 VPN 也能访问外网。此任务排除 Mac 连通性作为参照。家庭与 VPS 对照脚本仅采集远端结果，Mac 负责管理、接收回执和本机配置核对。日常 SSH 验收与代理业务分开。
+
+2027-01-01 的 [iPhone sing-box 与家庭 Linux 模型连接稳定性计划](docs/45_singbox_linux_stability_plan.md)和[目标模式执行指令](docs/46_singbox_linux_stability_goal.md)记录了手机切网实测、家庭端取证、Linux Codex 启动限制与 VPS 换机判断条件。
+
 在 Mac 用 `python3 -B scripts/maintain_linux_boot.py --inspect` 可只读核实[同代开机程序和巡检接续](docs/linux_boot_profiles.md)。升级和回退由主项目的本人终端入口协调。系统文件在位、服务加载和实际开机联网分别验收。
 
 Linux 登录前联网的[隔离验证](docs/linux_boot_profiles.md)可通过已登记的备用 SSH 一次执行。它用虚构配置验证读取，并在内存中演练原巡检登记的升级和回退。保留当前服务、桌面密钥环和换机登记。候选维护函数可在原换机锁内保存原程序、准备配置、交换版本和独立核对读取结果。核对失败时，只有原事务、两份程序和运行实例均可确认才回退。经授权的同代巡检更新可沿用原登记，无须重新导出节点。首次准备、分族诊断和后续换机仍需已解锁的原会话。
