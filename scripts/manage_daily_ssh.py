@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lib import vps_registry as reg
@@ -33,6 +34,7 @@ MESH = 'lab-linux-tailscale'
 START = '# BEGIN rpn-daily-ssh v1\n'
 END = '# END rpn-daily-ssh v1\n'
 DIGEST = r'[a-f0-9]{64}'
+DESKTOP_WINDOW = 180
 MESH_HOST = f'Host {BACKUP} {MESH}'
 MESH_TIMEOUT = '    # rpn managed mesh handshake budget\n'
 EXCLUDE = f'Host * !{BACKUP} !{MESH}'
@@ -185,7 +187,13 @@ def mesh_identity(config, primary):
 
 
 def mesh_binary():
-    from lib.patrol_transport import TAILSCALE_BINS
+    # The versioned guard ships only this file and vps_registry.py. Never
+    # search PATH or import from an adjacent working copy in that process.
+    if (Path(__file__).parent / 'lib/patrol_transport.py').is_file():
+        from lib.patrol_transport import TAILSCALE_BINS
+    else:
+        TAILSCALE_BINS = ('/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale',
+                          '/Applications/Tailscale.app/Contents/MacOS/Tailscale')
     binary = next((p for p in TAILSCALE_BINS if os.access(p,os.X_OK)),None)
     check(binary is not None,'DAILY_MESH_CLIENT_MISSING')
     return binary
@@ -276,6 +284,101 @@ def initial(source, approved, version, binary, forwards=False):
     return ''.join(lines).encode()
 
 
+def desktop_parent():
+    """Only a fresh lab-linux SSH client launched by the desktop is eligible."""
+    def process(pid, fields):
+        try:
+            proc = subprocess.run(['/bin/ps', '-p', str(pid), '-o', fields], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return ''
+        return proc.stdout.strip() if proc.returncode == 0 else ''
+
+    pid = os.getppid()
+    info = process(pid, 'ppid=,comm=').split(None, 1)
+    if len(info) != 2 or info[1] != '/usr/bin/ssh' or not info[0].isdecimal():
+        return False
+    owner = process(int(info[0]), 'comm=')
+    app = '/Applications/ChatGPT.app/Contents/'
+    helper = (re.escape(app + 'Frameworks/Codex Framework.framework/Versions/') +
+              r'[0-9]+(?:\.[0-9]+)*/Helpers/Codex \(Aperitif\)\.app/Contents/MacOS/Codex \(Aperitif\)')
+    if owner != app + 'MacOS/ChatGPT' and not re.fullmatch(helper, owner):
+        return False
+    words = process(pid, 'command=').split()
+    if not words or words[0] != '/usr/bin/ssh':
+        return False
+    i, forward = 1, False
+    while i < len(words):
+        if words[i] in ('-T', '-v'):
+            i += 1
+        elif (words[i] == '-o' and i + 1 < len(words)
+              and re.fullmatch(r'(?:BatchMode=yes|ServerAlive(?:Interval|CountMax)=[0-9]+|'
+                               r'ControlMaster=no|ControlPath=none|ExitOnForwardFailure=yes)',
+                               words[i+1], re.I)):
+            i += 2
+        elif words[i] == '-R' and not forward and i + 1 < len(words):
+            # The desktop's separate app-server transport forwards a remote
+            # Unix socket to its own loopback port. Do not alter the forwards.
+            spec = words[i+1]
+            match = re.fullmatch(r'/tmp/[\w.-]+/[\w.-]+:(?:127\.0\.0\.1|localhost):([0-9]{1,5})', spec)
+            if not match or '..' in spec or not 0 < int(match[1]) <= 65535:
+                return False
+            i, forward = i + 2, True
+        else:
+            return (words[i] == PRIMARY and os.getppid() == pid
+                    and (i + 1 == len(words) or not words[i+1].startswith('-')))
+    return False
+
+
+def desktop_transport(expected, primary):
+    """One operator-opened window, never retry a failed SSH authentication."""
+    record = state() / 'desktop-window.json'
+    if not os.path.lexists(record) or not desktop_parent():
+        return None
+    window = json.loads(reg.read_public(record))
+    check(isinstance(window, dict) and set(window) == {'created','version','config','generation'}
+          and type(window['created']) is int, 'DAILY_INVALID_WINDOW')
+    if not 0 <= time.time() - window['created'] < DESKTOP_WINDOW:
+        return None
+    if window['generation'] != expected or guard_path(window['version']) != Path(__file__).resolve():
+        return None
+    path = Path.home() / '.ssh/config'
+    reg.safe_path(path)
+    check(reg.digest(path.read_bytes()) == window['config'], 'DAILY_DESKTOP_CONFIG_CHANGED')
+    approved = Path(reg.current_backup_config())
+    check(reg.digest(backup_bytes(approved)) == expected, 'DAILY_PRIMARY_GENERATION_STALE')
+    verify_primary(path, approved)
+    mesh = effective(path, MESH)
+    mesh_identity(mesh, primary)
+    address, port = single(mesh, 'hostname'), single(mesh, 'port')
+    check(port.isdecimal() and 0 < int(port) <= 65535, 'DAILY_INVALID_MESH_PORT')
+    binary = mesh_binary()
+    status = subprocess.run([binary,'status','--json'], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=4, check=True)
+    peers = json.loads(status.stdout)
+    check(peers.get('BackendState') == 'Running' and not peers.get('ExitNodeStatus') and
+          any(p.get('HostName') == 'lab-root' and p.get('Online') is True and
+              address in (p.get('TailscaleIPs') or ()) for p in (peers.get('Peer') or {}).values()),
+          'DAILY_MESH_PEER_UNVERIFIED')
+    check(reg.digest(path.read_bytes()) == window['config'] and
+          reg.digest(backup_bytes(Path(reg.current_backup_config()))) == expected
+          and reg.read_public(record) == reg.encode(window), 'DAILY_DESKTOP_WINDOW_CHANGED')
+    if not 0 <= time.time() - window['created'] < DESKTOP_WINDOW:
+        return None
+    return [binary,'nc',address,port]
+
+
+def clear_window(journal, after, expected=None):
+    """Under the adoption lock, retire only a window for this exact projection."""
+    target = journal / 'desktop-window.json'
+    if os.path.lexists(target):
+        raw = reg.read_public(target)
+        window = json.loads(raw)
+        if (window.get('config') == after and (expected is None or expected == raw)
+                and reg.read_public(target) == raw):
+            target.unlink()
+
+
 def proxy(expected):
     path = Path(reg.current_backup_config())
     src = backup_bytes(path)
@@ -285,6 +388,10 @@ def proxy(expected):
     check(args[0]=='/usr/bin/ssh' and args.count('-W')==1 and
           args[args.index('-W')+1]=='%h:%p' and sum('%' in arg for arg in args)==1, 'DAILY_UNSUPPORTED_PROXY')
     args[args.index('-W')+1] = single(cfg,'hostname')+':'+single(cfg,'port')
+    alternate = desktop_transport(expected, cfg)
+    if alternate is not None:
+        print('rpn-daily-ssh: desktop-mesh', file=sys.stderr, flush=True)
+        args = alternate
     os.execv(args[0],args)
 
 
@@ -342,14 +449,32 @@ def preflight():
     return path,before,mode,after,version,approved
 
 
+def rescue_preflight():
+    """Reproject only the verified guard. Keep the original release for rollback."""
+    path,before,mode,after,_,approved = preflight()
+    check(managed(before) and before == after, 'DAILY_RESCUE_NEEDS_CURRENT')
+    block,old = projected(before)
+    version = tool_version(tool_sources())
+    check(version != old, 'DAILY_RESCUE_SAME_GUARD')
+    replacement = projection(backup_bytes(approved), version, CURSOR_MARK in block, FORWARD_MARK in block)
+    after = before.replace(block.encode(), replacement.encode(), 1)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        candidate = Path(folder) / 'config'
+        reg.replace(candidate.parent, candidate.name, after)
+        verify_primary(candidate, approved, check_tool=False)
+    return path,before,mode,after,version,approved
+
+
 def signature(before,after,mode):
     return reg.digest(reg.encode([reg.digest(before),reg.digest(after),mode]))
 
 
 def operate(action,expected=None):
     from lib import backup_mac_adoption as mac
-    if action=='preview':
-        _,before,mode,after,_,_=preflight()
+    check(action in ('preview','apply','rescue-preview','rescue-apply','rollback'), 'DAILY_ACTION')
+    plan = rescue_preflight if action.startswith('rescue-') else preflight
+    if action in ('preview','rescue-preview'):
+        _,before,mode,after,_,_=plan()
         return {'status':'current' if before==after else 'ready','expected':signature(before,after,mode)}
     journal=state()
     journal.mkdir(mode=0o700,exist_ok=True)
@@ -369,8 +494,9 @@ def operate(action,expected=None):
                     mac._swap(path,(now,mode),original)
                 else:
                     check(mac._snapshot(path)==(original,mode),'DAILY_ROLLBACK_DRIFT')
+                clear_window(journal,rec['after'])
             return {'status':'rolled_back'}
-        path,before,mode,after,version,approved=preflight()
+        path,before,mode,after,version,approved=plan()
         receipt=signature(before,after,mode)
         reg.expected_hash(expected,receipt)
         if before==after:
@@ -395,18 +521,33 @@ def operate(action,expected=None):
                       'DAILY_VPS_CHANGED')
             check(Path(manifest['assets']['ssh_config']['path'])==approved and reg.matches_backup(entry,manifest,config,data),
                   'DAILY_VPS_CHANGED')
-            mac._swap(path,(before,mode),after)
+            record = None
+            if action == 'rescue-apply':
+                prior = journal / 'desktop-window.json'
+                if os.path.lexists(prior):
+                    previous = json.loads(reg.read_public(prior))
+                    check(type(previous.get('created')) is int and
+                          time.time() >= previous['created'] + DESKTOP_WINDOW, 'DAILY_WINDOW_IN_USE')
+                record = reg.encode(dict(created=int(time.time()), version=version,
+                                         generation=reg.digest(backup_bytes(approved)), config=reg.digest(after)))
             try:
+                if record is not None:
+                    reg.replace(journal, 'desktop-window.json', record)
+                    check(reg.read_public(journal/'desktop-window.json') == record, 'DAILY_WINDOW_UNVERIFIED')
+                mac._swap(path,(before,mode),after)
                 verify_primary(path,approved)
             except BaseException:
-                mac._swap(path,(after,mode),before)
+                if record is not None:
+                    clear_window(journal,reg.digest(after),record)
+                if mac._snapshot(path) == (after,mode):
+                    mac._swap(path,(after,mode),before)
                 raise
         return {'status':'adopted','receipt':receipt}
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('preview','apply','rollback','proxy'))
+    parser.add_argument('action',choices=('preview','apply','rescue-preview','rescue-apply','rollback','proxy'))
     parser.add_argument('digest',nargs='?')
     args=parser.parse_args()
     try:

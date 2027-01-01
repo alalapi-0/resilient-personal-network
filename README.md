@@ -2,6 +2,8 @@
 
 [本次同步与 Linux Codex 恢复计划](docs/53_github_linux_game_recovery.md)列出了主分支核对、原任务续接和一小时观察的验收条件。
 
+若日常 SSH 正在传输且新连接收不到服务端标识，见[临时恢复 Mac 上的 Codex SSH 连接](docs/53_github_linux_game_recovery.md#临时恢复-mac-上的-codex-ssh-连接)。操作前须已确认备用通道能以原身份登录同一台主机。普通终端和编辑器继续用原入口。
+
 [查看 2027 年 1 月 1 日的网络调查报告](docs/52_network_investigation_report.md)，了解手机新配置的实机结果、家庭代理、反向 SSH 和当前未验收项。
 
 三端配置目标已按机主最终范围完成，见[收尾记录](docs/49_three_device_repair_report.md#第二十一轮)和[VPS 配置评估](docs/52_network_investigation_report.md#vps-配置评估)。[修订计划](docs/50_network_repair_plan.md)、[目标模式执行 Prompt](docs/51_network_repair_goal.md)、[前版计划](docs/47_three_device_repair_plan.md)和[前版 Prompt](docs/48_three_device_repair_goal.md)保留供追溯。
